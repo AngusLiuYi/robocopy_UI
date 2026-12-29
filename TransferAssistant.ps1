@@ -587,51 +587,133 @@ function Resolve-PeerName {
     return $Server
 }
 
+# 本机 IPv4 明细（含网卡介质/速率）：用来判断某个对端 IP 在本机走的是有线还是 WiFi
+function Get-LocalIPv4Info {
+    $res = @()
+    try {
+        $ad = @{}
+        foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) { $ad[[int]$a.ifIndex] = $a }
+        foreach ($r in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+            $ip = [string]$r.IPAddress
+            if (-not $ip -or $ip -like '127.*' -or $ip -like '169.254.*') { continue }
+            if ($r.AddressState -and [string]$r.AddressState -ne 'Preferred') { continue }
+            $a = $ad[[int]$r.InterfaceIndex]
+            if ($a -and $a.Status -ne 'Up') { continue }
+            $res += [pscustomobject]@{
+                IP        = $ip
+                Prefix    = [int]$r.PrefixLength
+                IfIndex   = [int]$r.InterfaceIndex
+                Alias     = if ($r.InterfaceAlias) { [string]$r.InterfaceAlias } elseif ($a) { [string]$a.Name } else { '' }
+                Media     = if ($a) { [string]$a.MediaType } else { '' }
+                LinkSpeed = if ($a) { [string]$a.LinkSpeed } else { '' }
+                Wired     = [bool]($a -and $a.MediaType -eq '802.3')
+            }
+        }
+    } catch { }
+    return $res
+}
+
+function Test-IpInSubnet {
+    param([string]$Ip, [string]$NetIp, [int]$Prefix)
+    try {
+        $a = [System.Net.IPAddress]::Parse($Ip).GetAddressBytes()
+        $b = [System.Net.IPAddress]::Parse($NetIp).GetAddressBytes()
+        if ($a.Length -ne 4 -or $b.Length -ne 4 -or $Prefix -le 0) { return $false }
+        if ($Prefix -gt 32) { $Prefix = 32 }
+        $full = [int][Math]::Floor($Prefix / 8)
+        for ($i = 0; $i -lt $full; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }
+        $rem = $Prefix % 8
+        if ($rem -gt 0) {
+            $mask = (0xFF -shl (8 - $rem)) -band 0xFF
+            if (($a[$full] -band $mask) -ne ($b[$full] -band $mask)) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+# 日志用：把对端 IP 翻译成「本机走哪块网卡（有线/WiFi、速率）」，一眼看出当前是网线直连还是 WiFi
+function Get-RouteText {
+    param([string]$RemoteIp)
+    if (-not $RemoteIp) { return '' }
+    try {
+        $hit = $null
+        foreach ($x in @(Get-LocalIPv4Info)) {
+            if (Test-IpInSubnet -Ip $RemoteIp -NetIp $x.IP -Prefix $x.Prefix) {
+                if (-not $hit -or ($x.Wired -and -not $hit.Wired)) { $hit = $x }
+            }
+        }
+        if ($hit) {
+            $kind = if ($hit.Wired) { '有线' } else { 'WiFi' }
+            $nm = if ($hit.Alias) { $hit.Alias } else { $hit.Media }
+            $sp = if ($hit.LinkSpeed) { ' ' + $hit.LinkSpeed } else { '' }
+            return ("{0}（本机 {1} {2}{3}）" -f $RemoteIp, $kind, $nm, $sp)
+        }
+    } catch { }
+    return $RemoteIp
+}
+
 # 设备名 -> IPv4：界面/日志里保留设备名，底层 UNC 和 TCP 一律用解析出的 IP
+# 同一台机常同时有 WiFi 和网线直连两个 IP，主机名的解析结果会来回变（路由器 DNS 给 WiFi 地址，
+# mDNS/LLMNR 给直连地址）。所以这里把所有已知 IP 合并成候选，按「TCP 445 可达 + 是否本机有线同网段」打分：
+# 有线同网段可达 > 其他同网段可达 > 其他可达；同分时优先保持当前 IP（PreferIp），不跟着解析结果乱跳。
 function Resolve-HostToIp {
-    param([string]$Name, [int]$TimeoutMs = 2500)
+    param([string]$Name, [int]$TimeoutMs = 2500, [string[]]$ExtraIps = @(), [string]$PreferIp = '')
     if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
     $n = $Name.Trim().TrimStart('\').TrimEnd('\')
     if ($n -match '^\d{1,3}(\.\d{1,3}){3}$') { return $n }
-    $ips = @()
-    try {
-        $ips = @([System.Net.Dns]::GetHostAddresses($n) |
-            Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
-            ForEach-Object { $_.IPAddressToString } |
-            Where-Object { $_ -notlike '127.*' -and $_ -notlike '169.254.*' })
-    } catch { }
-    if ($ips.Count -eq 0) {
-        try {
-            $ips = @(Resolve-DnsName -Name $n -Type A -ErrorAction Stop |
-                Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress })
-        } catch { }
+    $raw = New-Object System.Collections.ArrayList
+    foreach ($x in @($ExtraIps)) {
+        $s = [string]$x
+        if ($s -match '^\d{1,3}(\.\d{1,3}){3}$') { [void]$raw.Add($s) }
     }
-    if ($ips.Count -eq 0) {
+    try {
+        foreach ($x in @([System.Net.Dns]::GetHostAddresses($n))) {
+            if ($x.AddressFamily -eq 'InterNetwork') { [void]$raw.Add($x.IPAddressToString) }
+        }
+    } catch { }
+    try {
+        foreach ($x in @(Resolve-DnsName -Name $n -Type A -ErrorAction Stop)) {
+            if ($x.IPAddress) { [void]$raw.Add([string]$x.IPAddress) }
+        }
+    } catch { }
+    # 单独再查一次 LLMNR/mDNS：路由器的 DNS 往往只登记了 WiFi 地址，而网线直连那头只能靠链路本地解析拿到；
+    # 不单独查的话，GetHostAddresses 有时只返回先到的 DNS 应答，候选里就缺了直连 IP
+    try {
+        foreach ($x in @(Resolve-DnsName -Name $n -Type A -LlmnrNetbiosOnly -ErrorAction Stop)) {
+            if ($x.IPAddress) { [void]$raw.Add([string]$x.IPAddress) }
+        }
+    } catch { }
+    $cand = @($raw | Where-Object { $_ -and $_ -notlike '127.*' -and $_ -notlike '169.254.*' } | Select-Object -Unique)
+    if ($cand.Count -eq 0) {
         try {
             $ping = New-Object System.Net.NetworkInformation.Ping
             $reply = $ping.Send($n, $TimeoutMs)
-            if ($reply -and $reply.Status -eq 'Success' -and $reply.Address) { $ips = @($reply.Address.IPAddressToString) }
+            if ($reply -and $reply.Status -eq 'Success' -and $reply.Address) { $cand = @($reply.Address.IPAddressToString) }
             $ping.Dispose()
         } catch { }
     }
-    if ($ips.Count -gt 0) {
-        $cand = @($ips | Select-Object -Unique)
-        if ($cand.Count -eq 1) { return $cand[0] }
-        # 多个 IP（如 WiFi + 网线直连都通）：先挑与本机同网段且 445 可达的，其次任意 445 可达，最后同网段/首个
-        $localIps = @(Get-LocalIPv4)
-        $sameSeg = @()
-        foreach ($ip in $cand) {
-            if ($ip -match '^(\d+\.\d+\.\d+)\.') {
-                $pfx = $Matches[1]
-                if (@($localIps | Where-Object { $_ -like "$pfx.*" }).Count -gt 0) { $sameSeg += $ip }
+    if ($cand.Count -eq 0) { return $null }
+    if ($cand.Count -eq 1) { return $cand[0] }
+
+    $locals = @(Get-LocalIPv4Info)
+    $best = $null; $bestScore = -100000
+    foreach ($ip in $cand) {
+        $reach = $false
+        try { $reach = Test-TcpPort -Server $ip -Port 445 -TimeoutMs 600 } catch { }
+        $wired = $false; $same = $false
+        foreach ($l in $locals) {
+            if (Test-IpInSubnet -Ip $ip -NetIp $l.IP -Prefix $l.Prefix) {
+                $same = $true
+                if ($l.Wired) { $wired = $true }
             }
         }
-        foreach ($ip in $sameSeg) { if (Test-TcpPort -Server $ip -Port 445 -TimeoutMs 800) { return $ip } }
-        foreach ($ip in $cand) { if (Test-TcpPort -Server $ip -Port 445 -TimeoutMs 800) { return $ip } }
-        if ($sameSeg.Count -gt 0) { return $sameSeg[0] }
-        return $cand[0]
+        if ($reach) { $score = if ($wired) { 5 } elseif ($same) { 4 } else { 2 } }
+        else { $score = if ($wired) { 1 } elseif ($same) { 0 } else { -1 } }
+        if ($PreferIp -and $ip -eq $PreferIp) { $score += 0.5 }
+        if ($score -gt $bestScore) { $best = $ip; $bestScore = $score }
     }
-    return $null
+    if ($best) { return $best }
+    return $cand[0]
 }
 
 function Test-TcpPort {
@@ -1344,13 +1426,28 @@ function Get-PeerRoot {
     param($W)
     $peer = $W.Peer
     if ($peer.Smoke) { return $peer.Smoke }
+    $known = @()
+    try { if ($peer.KnownIps) { $known = @($peer.KnownIps | ForEach-Object { [string]$_ }) } } catch { }
+    if ($peer.Ip) { $known += [string]$peer.Ip }
     $newIp = $null
-    try { $newIp = Resolve-HostToIp -Name $peer.Name } catch { }
+    try { $newIp = Resolve-HostToIp -Name $peer.Name -ExtraIps $known -PreferIp ([string]$peer.Ip) } catch { }
     if (-not $newIp) { $newIp = $peer.Ip }
     if ($newIp -and $newIp -ne $peer.Ip) {
         $oldIp = $peer.Ip
         $peer.Ip = $newIp
-        Add-Log "对端 $($peer.Name) 解析到新 IP：$oldIp → $newIp，正在按新 IP 重新连接..."
+        # 记住用过的 IP 作为后续候选：同一台机常同时有 WiFi 和网线直连 IP，名字解析结果会来回变，
+        # 有了候选列表才能每次都稳定挑出「有线同网段且 445 可达」的那个
+        try {
+            if (-not $peer.KnownIps) { $peer.KnownIps = New-Object System.Collections.ArrayList }
+            if (-not $peer.KnownIps.Contains($newIp)) { [void]$peer.KnownIps.Add($newIp) }
+        } catch { }
+        Add-Log ("对端 {0} 解析到新 IP：{1} → {2}，正在按新 IP 重新连接..." -f $peer.Name, (Get-RouteText -RemoteIp $oldIp), (Get-RouteText -RemoteIp $newIp))
+        # 正在跑的任务，目标路径在启动那一刻就固定了，不会中途换 IP：明确提示，避免以为它已经切到新地址了
+        $runningJob = $null
+        try { foreach ($xj in $W.Jobs) { if ($xj.Status -eq '传输中') { $runningJob = $xj; break } } } catch { }
+        if ($runningJob) {
+            Add-Log ("注意：正在传输的「{0}」仍经旧地址 {1} 传输（启动时已固定路径），新地址从下一个任务或重试开始生效" -f $runningJob.Name, $oldIp)
+        }
         if ($peer.User) {
             try {
                 # 重连放后台线程，避免 SMB 卡住时冻结界面
@@ -1378,6 +1475,12 @@ function Get-PeerRoot {
             Invoke-PaneNavigate $rp ($newRoot + $rel)
         } catch { Add-Log "刷新对方浏览器失败：$($_.Exception.Message)" }
     }
+    try {
+        if ($peer.Ip) {
+            if (-not $peer.KnownIps) { $peer.KnownIps = New-Object System.Collections.ArrayList }
+            if (-not $peer.KnownIps.Contains([string]$peer.Ip)) { [void]$peer.KnownIps.Add([string]$peer.Ip) }
+        }
+    } catch { }
     return "\\$($peer.Ip)\$($peer.Share)"
 }
 
@@ -1430,6 +1533,10 @@ function Start-JobProc {
     $j.LastAtTicks = 0L
     $j.NextProbeAt = $null
     $j.RateNow = 0
+    # 每次开始都记一行实际走的对端 IP 和本机网卡（有线/WiFi），排查时一眼看出任务走的是哪条路
+    if (-not $W.Peer.Smoke) {
+        try { Add-Log ("{0}：开始传输，经 {1}" -f $j.Name, (Get-RouteText -RemoteIp ([string]$W.Peer.Ip))) } catch { }
+    }
     try {
         $j.Proc = Start-Process robocopy.exe -ArgumentList $argList -WindowStyle Hidden -PassThru -ErrorAction Stop
         $j.Status = '传输中'
@@ -1906,10 +2013,13 @@ function Open-PeerWindow {
     $remoteRoot = if ($SmokeRemote) { $SmokeRemote } else { "\\$PeerIp\$PeerShare" }
 
     # 对端状态：Name 是界面上的设备名，Ip 是底层实际使用的地址（每次开始/重试传输时重新解析）
+    # KnownIps 保存这台机出现过的 IP（通常是 WiFi + 网线直连），供解析时一起打分，避免解析结果来回跳
     $peer = @{
         Name = $PeerHost; Ip = $PeerIp; Share = $PeerShare
         User = $PeerUser; Pwd = $PeerPwd; Smoke = $SmokeRemote
+        KnownIps = (New-Object System.Collections.ArrayList)
     }
+    try { if ($PeerIp) { [void]$peer.KnownIps.Add([string]$PeerIp) } } catch { }
 
     $f = New-Object System.Windows.Forms.Form
     $f.Text = "传输助手 - 已连接 $PeerHost"
@@ -2458,7 +2568,7 @@ function Invoke-MainConnectClickCore {
             return
         }
         $isIpInput = ($peerInput -match '^\d{1,3}(\.\d{1,3}){3}$')
-        if ($peerIp -ne $peerInput) { Add-Log "名称解析：$peerInput → $peerIp（底层统一用 IP 传输）" }
+        if ($peerIp -ne $peerInput) { Add-Log "名称解析：$peerInput → $(Get-RouteText -RemoteIp $peerIp)（底层统一用 IP 传输）" }
 
         Add-Log "正在测试 $peerInput（$peerIp）连通性（TCP $port）..."
         if (-not (Test-TcpPort -Server $peerIp -Port $port -TimeoutMs 2000)) {
