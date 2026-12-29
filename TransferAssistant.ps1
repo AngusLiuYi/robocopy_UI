@@ -85,6 +85,8 @@ if (-not ('TAProbe' -as [type])) {
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 public static class TAProbe {
@@ -100,9 +102,24 @@ public static class TAProbe {
         public bool HasValue;
         public int Running;
     }
+    class TcpEntry {
+        public bool Alive;
+        public long AtTicks;
+        public bool HasValue;
+        public int Running;
+    }
+    class ConnEntry {
+        public bool Ok;
+        public string Message = "";
+        public long AtTicks;
+        public bool HasValue;
+        public int Running;
+    }
     static readonly object _lock = new object();
     static readonly Dictionary<string, SizeEntry> _size = new Dictionary<string, SizeEntry>();
     static readonly Dictionary<string, AliveEntry> _alive = new Dictionary<string, AliveEntry>();
+    static readonly Dictionary<string, TcpEntry> _tcp = new Dictionary<string, TcpEntry>();
+    static readonly Dictionary<string, ConnEntry> _conn = new Dictionary<string, ConnEntry>();
 
     // 安排一次后台大小探测（文件：FileInfo.Length；目录：递归累加，慢但在后台，不卡界面）
     public static void ProbeSize(string key, string path, bool isDir) {
@@ -194,6 +211,104 @@ public static class TAProbe {
         }
     }
 
+    // 安排一次后台 TCP 445 探活（只测链路/端口，不碰 SMB 会话与共享文件，robocopy 再忙也不影响）
+    public static void ProbeTcp(string key, string host, int port, int timeoutMs) {
+        TcpEntry e;
+        lock (_lock) {
+            if (!_tcp.TryGetValue(key, out e)) { e = new TcpEntry(); _tcp[key] = e; }
+            if (e.Running == 1) return;
+            e.Running = 1;
+        }
+        ThreadPool.QueueUserWorkItem(delegate {
+            bool ok = false;
+            try {
+                using (TcpClient c = new TcpClient()) {
+                    IAsyncResult ar = c.BeginConnect(host, port, null, null);
+                    if (ar.AsyncWaitHandle.WaitOne(timeoutMs)) {
+                        try { c.EndConnect(ar); ok = c.Connected; } catch { ok = false; }
+                    }
+                }
+            } catch { }
+            lock (_lock) {
+                e.Alive = ok;
+                e.HasValue = true;
+                e.AtTicks = DateTime.UtcNow.Ticks;
+                e.Running = 0;
+            }
+        });
+    }
+
+    public static bool TryReadTcp(string key, out bool alive, out long atTicks, out bool hasValue, out bool running) {
+        alive = false; atTicks = 0L; hasValue = false; running = false;
+        lock (_lock) {
+            TcpEntry e;
+            if (!_tcp.TryGetValue(key, out e)) return false;
+            alive = e.Alive; atTicks = e.AtTicks; hasValue = e.HasValue; running = (e.Running == 1);
+            return true;
+        }
+    }
+
+    // 后台重建 SMB 连接（WNetAddConnection2W）：断网恢复后调用，绝不占用 UI 线程
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct NETRESOURCE {
+        public int dwScope;
+        public int dwType;
+        public int dwDisplayType;
+        public int dwUsage;
+        public string lpLocalName;
+        public string lpRemoteName;
+        public string lpComment;
+        public string lpProvider;
+    }
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    static extern int WNetAddConnection2W(ref NETRESOURCE lpNetResource, string lpPassword, string lpUsername, int dwFlags);
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    static extern int WNetCancelConnection2W(string lpName, int dwFlags, bool fForce);
+
+    public static void ConnectShare(string key, string remote, string user, string pwd) {
+        ConnEntry e;
+        lock (_lock) {
+            if (!_conn.TryGetValue(key, out e)) { e = new ConnEntry(); _conn[key] = e; }
+            if (e.Running == 1) return;
+            e.Running = 1;
+            e.HasValue = false;
+        }
+        ThreadPool.QueueUserWorkItem(delegate {
+            bool ok = false;
+            string msg = "";
+            try {
+                try { WNetCancelConnection2W(remote, 0, true); } catch { }
+                NETRESOURCE nr = new NETRESOURCE();
+                nr.dwType = 1; // RESOURCETYPE_DISK
+                nr.lpRemoteName = remote;
+                int rc = WNetAddConnection2W(ref nr, pwd, user, 0);
+                if (rc == 0) {
+                    ok = Directory.Exists(remote);
+                    if (!ok) msg = "连接返回成功但共享路径不可访问";
+                } else {
+                    msg = "WNetAddConnection2 返回 " + rc;
+                }
+            } catch (Exception ex) { msg = ex.Message; }
+            lock (_lock) {
+                e.Ok = ok;
+                e.Message = msg ?? "";
+                e.HasValue = true;
+                e.AtTicks = DateTime.UtcNow.Ticks;
+                e.Running = 0;
+            }
+        });
+    }
+
+    public static bool TryReadConnect(string key, out bool ok, out long atTicks, out bool hasValue, out bool running, out string message) {
+        ok = false; atTicks = 0L; hasValue = false; running = false; message = "";
+        lock (_lock) {
+            ConnEntry e;
+            if (!_conn.TryGetValue(key, out e)) return false;
+            ok = e.Ok; atTicks = e.AtTicks; hasValue = e.HasValue; running = (e.Running == 1); message = e.Message ?? "";
+            return true;
+        }
+    }
+
     // 窗口关闭时清掉该窗口名下所有探测缓存
     public static void ClearPrefix(string prefix) {
         if (string.IsNullOrEmpty(prefix)) return;
@@ -202,6 +317,10 @@ public static class TAProbe {
             foreach (string k in ks) if (k.StartsWith(prefix, StringComparison.Ordinal)) _size.Remove(k);
             ks = new List<string>(_alive.Keys);
             foreach (string k in ks) if (k.StartsWith(prefix, StringComparison.Ordinal)) _alive.Remove(k);
+            ks = new List<string>(_tcp.Keys);
+            foreach (string k in ks) if (k.StartsWith(prefix, StringComparison.Ordinal)) _tcp.Remove(k);
+            ks = new List<string>(_conn.Keys);
+            foreach (string k in ks) if (k.StartsWith(prefix, StringComparison.Ordinal)) _conn.Remove(k);
         }
     }
 }
@@ -823,33 +942,33 @@ function Invoke-HeartbeatTick {
     } catch { }
 }
 
-# 非阻塞：只安排一次后台探测并返回上一次探测的结果（探测在 TAProbe 线程池里做，UI 线程不碰 SMB）
+# 非阻塞探活：以 TCP 445 为准（后台线程池，1.2s 超时）。链路通就算在线；
+# SMB 被 robocopy 打满 / 心跳文件读不动 都不再误判成「网络中断」。
+# 断线判定：连续 10 秒没有一次成功的 TCP 445 探测 → 离线；恢复需一次成功探测。
 function Test-PeerAlive {
     param($W)
     $ip = [string]$W.Peer.Ip
     if (-not $ip -or $ip -match '^127\.' -or $W.Peer.Smoke) { return $true }
-    if (-not $W.StartedAt) { $W.StartedAt = Get-Date }
-    $share = [string]$W.Peer.Share
-    $pk = 'alive|' + [string]$W.Key
-    try {
-        $hb = "\\$ip\$share\_peer\hb-$($W.Peer.Name).json"
-        $pd = "\\$ip\$share\_peer"
-        [TAProbe]::ProbeAlive($pk, $hb, $pd)
-    } catch { }
-    [double]$age = -1.0
-    [long]$at = 0L
-    [bool]$hasV = $false
-    [bool]$run = $false
-    try { [void][TAProbe]::TryReadAlive($pk, [ref]$age, [ref]$at, [ref]$hasV, [ref]$run) } catch { }
-    if ($hasV -and $age -ge 0) {
-        # AgeSec 是“探测完成那一刻”心跳距今的秒数，再补上探测完成到现在经过的时间
-        $extra = ([DateTime]::UtcNow.Ticks - $at) / 10000000.0
-        if ($extra -lt 0) { $extra = 0 }
-        if (($age + $extra) -lt 20) { return $true }
-        return $false
+    $now = Get-Date
+    if (-not $W.StartedAt) { $W.StartedAt = $now }
+    if (-not $W.LastNetOk) { $W.LastNetOk = $W.StartedAt }
+    $tk = 'tcp|' + [string]$W.Key + '|' + $ip
+    try { [TAProbe]::ProbeTcp($tk, $ip, 445, 1200) } catch { }
+    [bool]$tAlive = $false
+    [long]$tAt = 0L
+    [bool]$tHas = $false
+    [bool]$tRun = $false
+    try { [void][TAProbe]::TryReadTcp($tk, [ref]$tAlive, [ref]$tAt, [ref]$tHas, [ref]$tRun) } catch { }
+    if ($tHas) {
+        $tExtra = ([DateTime]::UtcNow.Ticks - $tAt) / 10000000.0
+        if ($tExtra -lt 0) { $tExtra = 0 }
+        if ($tAlive -and $tExtra -lt 6) {
+            $W.LastNetOk = $now
+            return $true
+        }
     }
-    # 心跳文件还没出现（刚连上 / 对端还没写心跳）：给 20 秒宽限
-    if (((Get-Date) - $W.StartedAt).TotalSeconds -lt 20) { return $true }
+    # 探测还没回来 / 偶发抖动：从上一次成功起给 10 秒宽限
+    if (($now - $W.LastNetOk).TotalSeconds -lt 10) { return $true }
     return $false
 }
 
@@ -1234,9 +1353,12 @@ function Get-PeerRoot {
         Add-Log "对端 $($peer.Name) 解析到新 IP：$oldIp → $newIp，正在按新 IP 重新连接..."
         if ($peer.User) {
             try {
-                $cr = Connect-Share -Server $newIp -Share $peer.Share -ServerName $peer.Name -User $peer.User -Pwd $peer.Pwd
-                if ($cr.Ok) { Add-Log "已按新 IP 重连 $($peer.Name)（$newIp）" }
-                else { Add-Log "按新 IP 重连失败：$($cr.Message)" }
+                # 重连放后台线程，避免 SMB 卡住时冻结界面
+                $ck = 'conn|' + [string]$W.Key
+                [TAProbe]::ConnectShare($ck, ("\\$newIp\$($peer.Share)"), ("$($peer.Name)\$($peer.User)"), [string]$peer.Pwd)
+                $W.ConnKey = $ck
+                $W.ConnCheckedAt = $null
+                Add-Log "已按新 IP 提交后台重连 $($peer.Name)（$newIp）"
             } catch { Add-Log "按新 IP 重连异常：$($_.Exception.Message)" }
         }
         try {
@@ -1263,30 +1385,8 @@ function Start-JobProc {
     param($W, $j)
     # 每次开始 / 重试都在这里重新解析一次对端 IP（界面显示仍是设备名，底层一律用 IP）
     $root = Get-PeerRoot $W
-    # 开跑前先确认共享根能访问（断网恢复后 SMB 会话/凭据可能失效）：不可访问就先重连，
-    # 还不行就把任务挂回「等待重连」，过 3 秒再试 —— 不算失败、不消耗重试次数
-    if (-not $W.Peer.Smoke -and $W.Peer.User) {
-        $reach = $false
-        try { $reach = [System.IO.Directory]::Exists($root) } catch { }
-        if (-not $reach) {
-            try {
-                $cr = Connect-Share -Server $W.Peer.Ip -Share $W.Peer.Share -ServerName $W.Peer.Name -User $W.Peer.User -Pwd $W.Peer.Pwd
-                if ($cr.Ok) { $reach = $true }
-            } catch { }
-        }
-        if (-not $reach) {
-            $j.NetRetry = [int]$j.NetRetry + 1
-            $j.Status = '等待重试'
-            $j.NextStart = (Get-Date).AddSeconds(3)
-            $j.Row.SubItems[2].Text = '-'
-            $j.Row.SubItems[3].Text = '等待重连'
-            $j.Row.ForeColor = [System.Drawing.Color]::DarkOrange
-            if ($j.NetRetry -le 1 -or ($j.NetRetry % 10) -eq 0) {
-                Add-Log ("{0}：对端共享 {1} 暂时不可访问，3 秒后重试（已等待 {2} 次）" -f $j.Name, $root, $j.NetRetry)
-            }
-            return
-        }
-    }
+    # 注意：这里不再同步 Directory.Exists / Connect-Share 检查共享根——SMB 繁忙时这类调用会把 UI 线程卡死几十秒。
+    # 断网恢复后的 SMB 重建放在后台线程（TAProbe.ConnectShare）；连不上时 robocopy 自己会失败并按重试/断线逻辑处理。
     if ($j.Kind -eq 'push') {
         $srcParent = $j.LocalParent
         $dstDir = if ($j.RelDst) { Join-Path $root $j.RelDst } else { $root }
@@ -1539,15 +1639,15 @@ function Invoke-WinTick {
     try {
         $jobs = $W.Jobs
         $nowT = Get-Date
-        # 每 3 秒检查一次对端心跳：对方退出/断网时不再关闭窗口，改为进入「断线重连」状态，
-        # 保持窗口和队列不动，每 3 秒自动探测，网络恢复后自动续传未完成的任务
+        # 每 3 秒用后台 TCP 445 探活一次（非 SMB 心跳文件）：断网时不关窗，进入「断线重连」状态，
+        # 保持窗口和队列不动，网络恢复后自动续传未完成任务
         if (-not $W.AliveNextCheck -or $nowT -ge $W.AliveNextCheck) {
             $W.AliveNextCheck = $nowT.AddSeconds(3)
             if (-not (Test-PeerAlive -W $W)) {
                 if (-not $W.Offline) {
                     $W.Offline = $true
                     $W.OfflineSince = $nowT
-                    Add-Log ("与 {0} 的连接中断（对方退出或网络断开）：窗口保持不关，每 3 秒自动重连，网络恢复后接着传未完成的任务…" -f $W.Peer.Name)
+                    Add-Log ("与 {0} 的网络连接中断（TCP 445 连续 10 秒不通）：窗口保持不关，每 3 秒自动重探，网络恢复后接着传未完成的任务…" -f $W.Peer.Name)
                     try { $W.Form.Text = "传输助手 - 已连接 $($W.Peer.Name)（连接中断，等待网络恢复…）" } catch { }
                     foreach ($jj in $jobs) {
                         if ($jj.Status -eq '传输中') { $jj.Row.SubItems[3].Text = '网络中断' }
@@ -1559,18 +1659,40 @@ function Invoke-WinTick {
                 $W.OfflineSince = $null
                 Add-Log ("已重新连上 {0}，正在恢复连接并继续传输…" -f $W.Peer.Name)
                 try { $W.Form.Text = "传输助手 - 已连接 $($W.Peer.Name)" } catch { }
-                # 断网后 SMB 会话/凭据映射通常会失效，这里按当前 IP 重新建一次（失败也没关系，传输重试前还会再试）
+                # 断网后 SMB 会话/凭据映射通常会失效：重建动作放后台线程（TAProbe.ConnectShare），绝不阻塞 UI
                 $peer = $W.Peer
                 if ($peer.User -and -not $peer.Smoke) {
                     try {
-                        $cr = Connect-Share -Server $peer.Ip -Share $peer.Share -ServerName $peer.Name -User $peer.User -Pwd $peer.Pwd
-                        if ($cr.Ok) { Add-Log "已重新建立与 $($peer.Name)（$($peer.Ip)）的 SMB 连接" }
-                        else { Add-Log "重新建立 SMB 连接失败：$($cr.Message)（传输重试时会再试）" }
-                    } catch { Add-Log "重新建立 SMB 连接异常：$($_.Exception.Message)" }
+                        $ck = 'conn|' + [string]$W.Key
+                        [TAProbe]::ConnectShare($ck, ("\\$($peer.Ip)\$($peer.Share)"), ("$($peer.Name)\$($peer.User)"), [string]$peer.Pwd)
+                        $W.ConnKey = $ck
+                        $W.ConnCheckedAt = $null
+                    } catch { Add-Log "提交后台重建 SMB 连接异常：$($_.Exception.Message)" }
                 }
-                # 正在等待重试的任务立刻恢复，不用再等退避时间
+                # 给后台重连一点时间，2 秒后再恢复等待中的任务；同时把断线期间改掉的界面状态恢复
                 foreach ($jj in $jobs) {
-                    if ($jj.Status -eq '等待重试') { $jj.NextStart = (Get-Date) }
+                    if ($jj.Status -eq '传输中') {
+                        $jj.Row.SubItems[3].Text = '传输中'
+                        $jj.Row.ForeColor = [System.Drawing.Color]::FromArgb(0, 90, 170)
+                    } elseif ($jj.Status -eq '等待重试') {
+                        $jj.NextStart = $nowT.AddSeconds(2)
+                    } elseif ($jj.Status -eq '等待') {
+                        $jj.Row.SubItems[3].Text = '等待'
+                        $jj.Row.ForeColor = [System.Drawing.Color]::Black
+                    }
+                }
+            }
+        }
+        # 后台重建 SMB 连接的结果：完成后日志记一行（成功/失败），轮询本身不阻塞
+        if ($W.ConnKey) {
+            if (-not $W.ConnCheckedAt -or $nowT -ge $W.ConnCheckedAt) {
+                $W.ConnCheckedAt = $nowT.AddSeconds(1)
+                [bool]$cOk = $false; [long]$cAt = 0L; [bool]$cHas = $false; [bool]$cRun = $false; [string]$cMsg = ''
+                try { [void][TAProbe]::TryReadConnect([string]$W.ConnKey, [ref]$cOk, [ref]$cAt, [ref]$cHas, [ref]$cRun, [ref]$cMsg) } catch { }
+                if ($cHas -and -not $cRun) {
+                    if ($cOk) { Add-Log "已在后台重新建立与 $($W.Peer.Name)（$($W.Peer.Ip)）的 SMB 连接" }
+                    else { Add-Log "后台重建 SMB 连接失败：$cMsg（传输重试时会继续尝试）" }
+                    $W.ConnKey = $null
                 }
             }
         }
@@ -1585,7 +1707,7 @@ function Invoke-WinTick {
                 if ($szHas) { $active.Size = $szB }
             }
             if ($active.Status -eq '等待重试') {
-                # 断线期间不空跑 robocopy，等心跳恢复（上面的分支会把 NextStart 设成立刻）
+                # 断线期间不空跑 robocopy，等网络恢复（上面的分支会把 NextStart 设成立刻）
                 if ($W.Offline) {
                     if ($active.Row.SubItems[3].Text -ne '等待重连') { $active.Row.SubItems[3].Text = '等待重连' }
                     return
@@ -1646,13 +1768,15 @@ function Invoke-WinTick {
                     else { Add-Log ("{0} 完成：用时 {1:N1} 秒，平均 {2}（日志：{3}）" -f $active.Name, $el, $rate, $active.Log) }
                 }
             } else {
-                # 实时速率：后台线程定期探测目标字节数（文件 1s / 目录 1.5s 一次，上一次没回来就不重复安排），
-                # 界面只读缓存结果 —— 传输把 SMB 打满时 UI 线程不做任何网络调用，不会再卡死
+                # 实时速率：只对「单个文件」任务每秒探一次目标文件大小（一次 FileInfo，开销很小）；
+                # 目录任务不再递归枚举远端目录（大量零碎文件时每秒枚举一次会把 SMB 打满、拖慢 robocopy 甚至卡住所有操作），
+                # 目录的速率改用下方「总大小 ÷ 已用时间」的均值兜底。断线期间停止探测。
                 $pk = 'size|' + [string]$W.Key + '|' + [string]$active.Uid
-                if (-not $active.NextProbeAt -or $nowT -ge $active.NextProbeAt) {
-                    try { [TAProbe]::ProbeSize($pk, [string]$active.RateTarget, [bool]$active.IsDir) } catch { }
-                    $gapMs = if ($active.IsDir) { 1500 } else { 1000 }
-                    $active.NextProbeAt = $nowT.AddMilliseconds($gapMs)
+                if (-not $active.IsDir -and -not $W.Offline) {
+                    if (-not $active.NextProbeAt -or $nowT -ge $active.NextProbeAt) {
+                        try { [TAProbe]::ProbeSize($pk, [string]$active.RateTarget, $false) } catch { }
+                        $active.NextProbeAt = $nowT.AddMilliseconds(1000)
+                    }
                 }
                 [long]$pb = 0L; [long]$pat = 0L; [bool]$phas = $false; [bool]$prun = $false
                 [void][TAProbe]::TryReadSize($pk, [ref]$pb, [ref]$pat, [ref]$phas, [ref]$prun)
@@ -1702,6 +1826,8 @@ function Invoke-WinClosed {
     try { $W.Timer.Dispose() } catch { }
     try { [TAProbe]::ClearPrefix('alive|' + [string]$W.Key) } catch { }
     try { [TAProbe]::ClearPrefix('size|' + [string]$W.Key + '|') } catch { }
+    try { [TAProbe]::ClearPrefix('tcp|' + [string]$W.Key) } catch { }
+    try { [TAProbe]::ClearPrefix('conn|' + [string]$W.Key) } catch { }
     foreach ($k in @($script:PeerWindows.Keys)) {
         if ($k -eq $W.Key -or $script:PeerWindows[$k] -eq $W.Form) { $script:PeerWindows.Remove($k) | Out-Null }
     }
