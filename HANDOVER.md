@@ -10,10 +10,10 @@
 ## 1. 一句话现状
 
 两台 Windows（2.5G 网口，网线直连或同一局域网）双向传文件，走 **SMB + robocopy**，零第三方依赖；
-主入口 `Start-TransferAssistant.bat` 提供 TCP 助手风格的监听/连接界面，连通后弹出三栏窗口（本机文件浏览器 | 传输详情 | 对方文件浏览器），支持右键与拖拽传输、失败自动重试、断点续传、断网后窗口不关等待重连并续传、关闭/强杀后的自动连接清理。
+主入口 `Start-TransferAssistant.bat` 提供 TCP 助手风格的监听/连接界面，连通后弹出三栏窗口（本机文件浏览器 | 传输详情 | 对方文件浏览器），支持右键与拖拽传输、传输任务右键停止/继续/取消、进度与剩余大小显示、失败自动重试、断点续传、`/MT` 并发数可调、断网后窗口不关等待重连并续传、关闭/强杀后的自动连接清理。
 
-- 代码状态：截至 2026-12-29 18:35 的最新版 `TransferAssistant.ps1`（3004 行）已包含 `README.md` 变更记录（至第十一次）的全部修复与需求。
-- 验证状态：语法检查 + `-SmokeTest` + 单机隔离夹具测试均通过；**真实双机（两台管理员会话）的完整流程、真实拔网线/断网续传、真实强杀守护清理、第十一次修复的双机实景尚未验收**（见第 8 节）。
+- 代码状态：截至 2026-12-29 19:0x 的最新版 `TransferAssistant.ps1`（3203 行）已包含 `README.md` 变更记录（至第十二次）的全部修复与需求。
+- 验证状态：语法检查 + `-SmokeTest` + 单机隔离夹具测试均通过；**真实双机（两台管理员会话）的完整流程、真实拔网线/断网续传、真实强杀守护清理、第十一次修复的双机实景、第十二次的真实大目录进度/并发效果均尚未验收**（见第 8 节）。
 
 ---
 
@@ -22,8 +22,8 @@
 | 文件 | 行数 | 角色 | 备注 |
 |---|---:|---|---|
 | `Start-TransferAssistant.bat` | 2 | **主入口**（两端双击） | 调 `TransferAssistant.ps1`，脚本内非管理员会自动 UAC 提权重启 |
-| `TransferAssistant.ps1` | 3004 | 主程序（全部核心逻辑） | PowerShell 5.1 + WinForms，UTF-8 with BOM |
-| `README.md` | 263 | 使用说明 + 故障速查 + 十一次变更记录 | 面向现场排查 |
+| `TransferAssistant.ps1` | 3203 | 主程序（全部核心逻辑） | PowerShell 5.1 + WinForms，UTF-8 with BOM |
+| `README.md` | 273 | 使用说明 + 故障速查 + 十二次变更记录 | 面向现场排查 |
 | `HANDOVER.md` | — | 本文档（交接存档） | 面向接手人 |
 | `Start-RobocopyGUI.bat` / `RobocopyGUI.ps1` | 2 / 605 | 旧版图形界面（备用） | 单机填源/目标跑 robocopy + 一键配共享 |
 | `01-Setup-Receiver.ps1` | 166 | 命令行版接收端部署 | 独立默认值仍是 `D:\TransferIn`（见第 7 节差异） |
@@ -64,7 +64,8 @@
 5. **三栏窗口操作**：
    - 左侧（本机）选中 → 拖到中间 = 推送到**右侧窗格当前目录**；右键「▶ 传输到对方当前目录」等效。
    - 右侧（对方）选中 → 拖到中间 = 拉取到**左侧窗格当前目录**；右键「◀ 拉取到本地当前目录」等效。
-   - 中间列表列：文件名 / 方向 / 速率 / 状态。
+   - 中间列表列：文件名 / 方向 / 速率 / 进度·剩余 / 状态；中间顶部有「并发」下拉（目录 `/MT`，默认 4）和「断点续传(/Z)」勾选。
+   - 中间传输区右键任务：停止（保留任务可继续）、继续传输、取消并从列表移除记录；已结束任务只有「从列表移除记录」。
 6. **关闭**：直接关窗口即可，会自动清理共享入口、SMB 映射、凭据并通知对端关窗。
 
 ---
@@ -100,7 +101,9 @@ Start-TransferAssistant.bat
 | 探活 | `Test-PeerAlive`(L1030) + `TAProbe.ProbeTcp` / `TryReadTcp` | 后台 TCP 445 探活（1.2s 超时），连续 10s 无成功探测才判离线；不再依赖 SMB 心跳文件 |
 | 会话 | `Save-Session` / `Disconnect-Peer` / `Send-Bye` / `Invoke-StaleSessionCleanup` / `Start-Watchdog` | 退出清理、bye、强杀兜底、启动残留清理 |
 | 浏览器 | `New-BrowserPane`(L1293) / `Invoke-Pane*` | 自绘资源管理器（TreeView+ListView+地址栏+返回/上级/刷新） |
-| 传输 | `Get-PeerRoot`(L1425) / `Start-JobProc`(L1487) / `Add-TransferJob` / `Invoke-SendPaths` / `Invoke-PullPaths` / `Invoke-WinTick`(L1744) | 队列、IP 重解析（带 `KnownIps`/`PreferIp`，换 IP 时写路径日志并提示运行中任务仍走旧地址）、robocopy 启动（开始日志带实际路径与本机网卡）、状态机、速率采样、重试/断线重连；后台重连 `TAProbe.ConnectShare` |
+| 传输 | `Get-PeerRoot`(L1441) / `Start-JobProc`(L1503) / `Add-TransferJob` / `Invoke-SendPaths` / `Invoke-PullPaths` / `Invoke-WinTick`(L1858) | 队列、IP 重解析（带 `KnownIps`/`PreferIp`，换 IP 时写路径日志并提示运行中任务仍走旧地址）、robocopy 启动（目录 `/MT:N` 取「并发」下拉默认 4；开始日志带实际路径与本机网卡）、状态机、速率/进度采样、重试/断线重连；后台重连 `TAProbe.ConnectShare` |
+| 任务操作 | `Invoke-WinStopJob`(L1803) / `Invoke-WinResumeJob`(L1823) / `Invoke-WinCancelJob`(L1839) / `Invoke-JobListMouseDown`(L1776) / `Invoke-JobMenuOpening`(L1788) | 传输区右键菜单：停止（保留行可继续）、继续（单文件 `ResumeZ`→`/Z`）、取消（结束并移除行） |
+| 进度格式 | `Format-ProgressText`(L1162) | `%` + 剩余大小；大小未知返回 `-` |
 | 拖拽 | `Invoke-BrowserItemDrag` / `Invoke-MidDragEnter` / `Invoke-MidDragDrop` / `Invoke-DropTransfer` | DataObject 格式 `'TransferAssistantItems'`（JSON `{side,paths}`） |
 | 三栏窗 | `Open-PeerWindow`(L1995) / `Invoke-WinClosed` / `Close-PeerByHost` | 窗口构造与关闭清理；peer 带 `KnownIps` 记录用过的 IP |
 | 主窗口 | `Invoke-MainListenClickCore` / `Invoke-MainConnectClickCore` / `Invoke-MainClosing` / `New-MainForm` | 监听/连接/关闭，按钮 Busy 防重入；连接日志的「名称解析」带 `Get-RouteText` |
@@ -109,7 +112,7 @@ Start-TransferAssistant.bat
 
 ### 5.3 传输任务状态机（`Invoke-WinTick`，400ms 定时器）
 
-- 状态：`等待` → `传输中` → `完成 / 完成(无变化) / 失败(退出码 N) / 等待重试 / 启动失败`。
+- 状态：`等待` → `传输中` → `完成 / 完成(无变化) / 失败(退出码 N) / 等待重试 / 已停止 / 启动失败`；`已停止` 可右键继续回 `等待`，取消则直接从列表移除。
 - 失败判定：robocopy 退出码 `≥8` 为失败，`<8` 成功（0=无变化，1=已复制，2/3=目标有额外文件）。
 - 普通失败：`Retry++`，等待 2s/4s/8s 后重排，显示 `重试 n/m`；次数用尽标红失败。
 - 网络断开（后台 TCP 445 探活连续 10 秒失败）：
@@ -118,7 +121,8 @@ Start-TransferAssistant.bat
   - 断线超过 45 秒 robocopy 仍不退出 → 结束该进程（`KilledForOffline`，按退出码 16 处理）。
   - 探活恢复（一次成功 TCP 445）→ 先在日志记「已重新连上」，后台线程 `TAProbe.ConnectShare`（`WNetAddConnection2W`）重建 SMB 会话（不占 UI 线程）→ 等待重试任务延后 2 秒启动；文件任务自动加 `/Z`；界面行状态复位。
   - 只有收到对方 **bye**（对方主动关窗/退出）才关窗断开。
-- 速率：`TAProbe` 只对**单个文件**每秒探一次目标大小（一次 `FileInfo`），UI 只读快照；**目录任务不做实时递归枚举**（避免打满 SMB），用「大小÷已用时间」均值兜底；完成后主日志写「用时 X 秒，平均 Y MB/s（日志路径）」。
+- 速率/进度：`TAProbe` 后台采样，UI 只读快照。单文件每秒探一次目标文件大小 → 实时速率 + `%`/剩余（精确）；目录每 5 秒探一次目标目录已写入总字节（上一次未完成不重复排）→ 两次采样增量算实时速率（首 5 秒显示 `-`）+ `%`/剩余（每 5 秒更新）。任务行 5 列：文件名 / 方向 / 速率 / 进度·剩余 / 状态。完成后主日志写「用时 X 秒，平均 Y MB/s（日志路径）」，成功时进度置 `100%`。
+- 手动操作：传输区右键任务 → `停止（暂停，可继续）`（kill robocopy、置 `已停止`、保留行）/ `继续传输`（回 `等待`，单文件 `ResumeZ=True` 下次 `/Z` 续传，目录 `/E` 跳过同名已完成文件）/ `取消传输并从列表移除`（kill + 从 Jobs 和列表移除）；已结束任务右键只有「从列表移除记录」。停止/取消后调度器自动继续下一个等待任务。
 - **UI 线程铁律**：`Invoke-WinTick` / `Start-JobProc` / 定时器回调里禁止任何同步网络调用（`Directory.Exists`、`Get-ChildItem` UNC、`Connect-Share`、`net use`、DNS 解析）。所有探测/重连走 `TAProbe` 线程池；恢复逻辑只读缓存快照。
 
 ### 5.4 握手与心跳文件（都在对方共享根的 `_peer\` 下）
@@ -188,13 +192,14 @@ powershell -ExecutionPolicy Bypass -File .\02-Set-StaticIP.ps1 -InterfaceAlias '
 | 6 | 拖文件夹只传目录不传文件 | robocopy 第 3 个位置参数是**文件筛选器**不是文件夹；目录任务改为「源=父目录\文件夹名，目标=目标目录\文件夹名」，不传第 3 参数 |
 | 7 | 断网导致传输窗口直接退出 | 心跳超时不再关窗，进入断线重连；网络失败不耗重试次数；恢复自动重连续传；仅 bye 才关窗 |
 | 8 | `/Z` 与 `/MT` 能否并用 | 未实测，保守不并用；勾 `/Z` 时目录任务去掉 `/MT`。`/Z` 本身明显降速 |
-| 9 | `SplitContainer` 导致进程静默退出 | 弃用，改固定 TreeView(170) + ListView(Fill) 与 TableLayoutPanel(34/32/34) |
+| 9 | `SplitContainer` 导致进程静默退出 | 弃用，改固定 TreeView(170) + ListView(Fill) 与 TableLayoutPanel(30/40/30) |
 | 10 | `ColumnStyles.Add` 返回值污染函数返回值 | 所有 `.Add()` 必须 `[void]` 或 `| Out-Null`，否则调用方拿不到窗口对象 |
 | 11 | 监听端刷屏「握手轮询异常」 | 加了 15s 回连冷却 + 已处理握手签名 + 处理完删握手文件（关窗后不被旧握手反复弹窗） |
 | 12 | 同名共享指向旧目录 | 自动按当前设置重建共享（如旧 `D:\TransferIn` → 新 `D:\`） |
 | 13 | 双网卡选错 IP | 有线优先；解析多 IP 时优先同网段且 445 可达 |
 | 14 | 单文件大文件性能 | 未勾 `/Z` 时加 `/J`（未缓冲 I/O） |
 | 15 | 双机同时误报「连接中断」，速率还在变，随后界面假死 | 旧版靠 SMB 心跳文件探活（SMB 被 robocopy 打满时读取超 20s 误判断网），恢复分支又在 UI 线程同步 `Connect-Share` 冻住界面；现改为后台 TCP 445 探活（连续 10s 失败才离线）+ 后台 `WNetAddConnection2` 重连 + 移除 `Start-JobProc` 同步可达性检查 + 目录任务不做实时递归大小探测 |
+| 16 | 目录速率「从上千掉到几十」看起来像持续降速 | 旧版目录速率列是累计均值 `总大小÷已用时间`，起点必然虚高、随时间衰减（完成日志的均值才是真实整体平均）；现改为每 5 秒采样目标目录字节的增量实时速率，并新增进度/剩余列；`/MT` 从固定 16 改为下拉（默认 4），大量大文件时可降为 1/2 |
 
 **已知不一致（待确认是否修）**：独立脚本 `01-Setup-Receiver.ps1` 默认 `-SharePath 'D:\TransferIn'`，而主程序界面默认 `D:\`（整盘）。两条入口各自独立，主入口不受影响；若只用 01 部署会得到文件夹共享而非整盘共享。
 
@@ -213,6 +218,13 @@ powershell -ExecutionPolicy Bypass -File .\02-Set-StaticIP.ps1 -InterfaceAlias '
   - 现场实测（ROG_001，运行中的旧版 GUI 与 robocopy PID 28152）：4 个 5 秒窗口内 robocopy 写入 4.70/4.59/3.75/3.15 MB/s，对应 WLAN 发送 4.84/4.69/3.88/3.32 MB/s，以太网发送始终 0.00 MB/s；向 `\\192.168.10.1\TransferIn` 写 8MB 的对照里以太网发送 0MB、WLAN 发送 10.1MB（已有 WiFi SMB 会话时，写直连 IP 的 UNC 仍走 WLAN）。
   - `Test-IpInSubnet`：/24、/25 正反例通过；`Get-RouteText`：`192.168.10.1` →「本机 有线 以太网 1 Gbps」、`192.168.51.106` →「本机 WiFi WLAN …」、`8.8.8.8` 原样返回。
   - `Resolve-HostToIp`：默认解析到 10.1（尽管 `nslookup OMEN-FLY` 经路由器 DNS 返回 51.106）；传入 `PreferIp=51.106` 仍选 10.1（0.1~0.4s）。`Get-PeerRoot`：`peer.Ip=51.106` 时切到 10.1，日志包含路径说明与「正在传输的 xxx 仍经旧地址 … 传输」提示；第二次调用保持 10.1 不跳。
+- 第十二次修复的隔离夹具测试（2026-12-29 19:0x，本地目录充当对端）：
+  - 语法 OK、`-SmokeTest` rc=0（5 列 + 「并发 4」下拉 + 底部右键提示截图正常；`DROP_JOBS=1->2`）。
+  - `Format-ProgressText`：0/50%/超总量/null 总大小分别输出 `0% · 剩 …`、`50% · 剩 …`、`100%`、`-`。
+  - 任务右键：等待任务菜单 `stop=True resume=False cancel=True`；停止后 `已停止`；已停止时菜单 `stop=False resume=True`；继续后回 `等待`。取消已结束任务：`Jobs` 与 `ListView` 行同步减少 1。
+  - 目录任务命令行：`并发=8` 时抓取运行中的 robocopy 命令行含 `/MT:8`；`并发=1` 的日志/命令行无 `/MT`（注：`/NJH` 时日志里没有选项行，命令行是用进程命令行核对的）。
+  - 停止运行中的任务：状态保持 `已停止`、`Proc=None`，之后再跑 Tick 不会被当作失败重试。
+  - 模拟目录任务（假 robocopy 进程 + 每 0.5s 往目标目录写 2MB）：首 5 秒速率 `-`、进度 `0% · 剩 100.0 MB`；第 5 秒后速率 `3.9 MB/s`、进度 `20% · 剩 80.0 MB`；真实本地 2GB 目录复制完成后进度 `100%`。
 - 更早的隔离测试（仍有效）：历史下拉 `×` 删除与落盘、会话保存与残留清理、守护脚本语法、目录复制对照（旧写法 files=0，新写法 files=2）、`/Z` 同步、清空队列、右键推/拉。
 - `ROG_001` 上实测过：`net use \\192.168.10.1\TransferIn /user:OMEN-FLY\admin 1` 成功、445 通、`Connect-Share` 重连 Ok。
 
@@ -224,6 +236,7 @@ powershell -ExecutionPolicy Bypass -File .\02-Set-StaticIP.ps1 -InterfaceAlias '
 - 真实鼠标拖拽（仅测了载荷转发，未测真实 OLE 拖放）。
 - 整盘根跳过授权后的实际耗时（单机逻辑已测，双机未计）。
 - 第十一次修复后的双机实景：两台换新版并重启后，确认每个任务开始日志显示「经 192.168.10.1（本机 有线 以太网 1 Gbps）」且速度恢复 100 MB/s 量级。
+- **第十二次修复的真实效果未验收**：真实双机大目录时的 5 秒采样进度/剩余是否随目标文件增长及时更新（取决于接收端文件系统对正在写入文件的长度刷新时机）；「并发=1/2/4」对 Halcon24.11 这类 11 GiB 多文件目录的实际速度差异；右键停止/继续在真实 SMB 传输中的体验。**接收端（OMEN-FLY）磁盘类型与写入瓶颈仍未确认**（远程 WMI 查询被安全策略拦截；本机源盘 ROG_001 为 NVMe，实测读 2.3 GB/s，不是源端瓶颈）。
 - **第十一次事件（17:43-17:48 速度从 111 MB/s 掉到 3~5 MB/s）已定位的部分**：17:44:41 设备名解析切到 WiFi IP 后，SMB 流量被 WiFi 会话接管（实测数据见上），17:47:50「切回 10.1」只重建了连接/刷新面板，运行中的 robocopy 与后续对 `\\192.168.10.1` 的访问仍走 WLAN。**不能确定的部分**：17:43:53 的「汇川更新库文件」（14 个文件 98.6MB，25.2s，3.9 MB/s）与 17:44:18 的「工业通讯测试」（90 个文件 32.1MB，11.8s，2.8 MB/s）变慢早于 17:44:41 的 WiFi 切换；当时是否已有其它途径建立的 WiFi SMB 会话、或直连链路短暂抖动/接收端繁忙，System / NetworkProfile / SmbClient 事件日志均无记录，无法确认。另外，本次测到的「直连写入也慢」其实是测试本身被 WiFi 会话接管，不能作为「接收端磁盘/直连链路变慢」的证据。
 
 ---
@@ -247,6 +260,7 @@ powershell -ExecutionPolicy Bypass -File .\02-Set-StaticIP.ps1 -InterfaceAlias '
 
 | 次序 | 日期 | 要点 |
 |---|---|---|
+| 第十二次 | 2026-12-29 19:0x | **`/MT` 可调（默认 4）+ 真实速率采样 + 进度/剩余列 + 任务右键停止/继续/取消**；目录每 5s 采样目标目录字节，单文件每秒探测；旧版目录速率是累计均值导致「1000→38」假象 |
 | 第十一次 | 2026-12-29 18:35 | **修「切到 WiFi、切回直连仍慢」**：解析合并当前/历史 IP + DNS + 专用 LLMNR/mDNS，按「有线同网段可达」优先打分并保持当前 IP；连接/切换/任务开始日志带「本机 有线/ WiFi + 网卡 + 速率」；实测发现 Windows SMB 会话复用导致写直连 IP 的 UNC 仍走 WLAN |
 | 第十次 | 2026-12-29 17:20 | **修双机同时误判断网 + 界面假死**：后台 TCP 445 探活（连续 10s 才离线）、后台 `WNetAddConnection2` 重连、移除 `Start-JobProc` 同步网络检查、目录不做实时递归大小探测、恢复后行状态复位 |
 | 第九次 | 2026-12-29 12:40 | **断网不关窗**：改断线重连状态机、网络失败不计重试上限、45s 杀卡死 robocopy、恢复续传、文件重试自动 `/Z` |
@@ -263,4 +277,4 @@ powershell -ExecutionPolicy Bypass -File .\02-Set-StaticIP.ps1 -InterfaceAlias '
 
 ---
 
-*本文档基于 2026-12-29 17:30 的代码与记忆日志整理（项目已迁移至 `D:\Angus\GitHub\robocopy-deploy\robocopy_UI\`）；代码有变更时请同步更新本文件与 `README.md`。*
+*本文档基于 2026-12-29 19:0x 的代码与记忆日志整理（项目已迁移至 `D:\Angus\GitHub\robocopy-deploy\robocopy_UI\`）；代码有变更时请同步更新本文件与 `README.md`。*

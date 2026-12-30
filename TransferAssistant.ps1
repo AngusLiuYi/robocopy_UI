@@ -354,6 +354,7 @@ $script:SmbUser = 'admin'
 $script:SmbPwd = '1'
 $script:Port = 445
 $script:UseRestartable = $false     # 断点续传 /Z 开关（界面勾选后同步到这里）
+$script:MtThreads = 4               # 目录任务 robocopy /MT 并发线程数（界面下拉选择，默认 4）
 $script:PeerWindows = @{}
 $script:WatchAttempts = @{}      # 握手回连失败冷却：对端 IP -> 上次尝试时间
 $script:HandledHandshakes = @{}  # 已处理过的握手签名，防同一份握手反复弹窗
@@ -1157,6 +1158,21 @@ function Format-Size {
     return ('{0} B' -f [int]$b)
 }
 
+# 进度文字：百分比 + 剩余大小（大小未知时只显示 -）
+function Format-ProgressText {
+    param($DoneBytes, $TotalBytes)
+    if ($null -eq $TotalBytes -or [long]$TotalBytes -le 0) { return '-' }
+    [long]$d = 0L
+    if ($null -ne $DoneBytes) { $d = [long]$DoneBytes }
+    if ($d -lt 0) { $d = 0L }
+    if ($d -gt [long]$TotalBytes) { $d = [long]$TotalBytes }
+    $pct = [int][Math]::Floor(($d * 100.0) / [double]$TotalBytes)
+    if ($pct -gt 100) { $pct = 100 }
+    $rem = [long]$TotalBytes - $d
+    if ($rem -le 0) { return '100%' }
+    return ('{0}% · 剩 {1}' -f $pct, (Format-Size $rem))
+}
+
 # 面板状态都放在 $Pane 这个 hashtable 里（Panel/Tree/List/Combo/Menu/State/...），
 # 事件脚本块只负责把 $s.Tag（就是 $Pane）传给下面的脚本级函数。
 function Invoke-PaneNavigate {
@@ -1514,10 +1530,15 @@ function Start-JobProc {
     $argList += @('/R:3', '/W:2', '/NP', '/NDL', '/NJH', '/NJS', ('/LOG:"{0}"' -f $log))
     $useZ = [bool]$script:UseRestartable
     # 单个任务重试时（网络断了再恢复 / 失败重试）：文件任务自动加 /Z，从断点接着传，不用从头重拷
-    $autoZ = (-not $useZ) -and (-not $j.IsDir) -and (([int]$j.Retry -gt 0) -or ([int]$j.NetRetry -gt 0))
+    $autoZ = (-not $useZ) -and (-not $j.IsDir) -and (([int]$j.Retry -gt 0) -or ([int]$j.NetRetry -gt 0) -or [bool]$j.ResumeZ)
     if ($j.IsDir) {
         $argList += '/E'
-        if (-not ($useZ -or $autoZ)) { $argList += '/MT:16' }
+        if (-not ($useZ -or $autoZ)) {
+            $mt = 4
+            try { $mt = [int]$script:MtThreads } catch { }
+            if ($mt -lt 1) { $mt = 1 }
+            if ($mt -gt 1) { $argList += ('/MT:{0}' -f $mt) }
+        }
     } elseif (-not ($useZ -or $autoZ)) {
         # 单文件大文件：robocopy 自带说明推荐 /J（未缓冲 I/O），减少双重缓冲开销
         $argList += '/J'
@@ -1533,6 +1554,12 @@ function Start-JobProc {
     $j.LastAtTicks = 0L
     $j.NextProbeAt = $null
     $j.RateNow = 0
+    $j.DoneBytes = $null
+    $j.NextDirProbeAt = $null
+    $j.DirLastBytes = $null
+    $j.DirLastAtTicks = 0L
+    $j.DirRateReady = $false
+    $j.StopRequested = $false
     # 每次开始都记一行实际走的对端 IP 和本机网卡（有线/WiFi），排查时一眼看出任务走的是哪条路
     if (-not $W.Peer.Smoke) {
         try { Add-Log ("{0}：开始传输，经 {1}" -f $j.Name, (Get-RouteText -RemoteIp ([string]$W.Peer.Ip))) } catch { }
@@ -1541,11 +1568,12 @@ function Start-JobProc {
         $j.Proc = Start-Process robocopy.exe -ArgumentList $argList -WindowStyle Hidden -PassThru -ErrorAction Stop
         $j.Status = '传输中'
         $j.Row.SubItems[2].Text = '-'
-        $j.Row.SubItems[3].Text = '传输中'
+        $j.Row.SubItems[3].Text = '-'
+        $j.Row.SubItems[4].Text = '传输中'
         $j.Row.ForeColor = [System.Drawing.Color]::FromArgb(0, 90, 170)
     } catch {
         $j.Status = '启动失败'
-        $j.Row.SubItems[3].Text = '启动失败'
+        $j.Row.SubItems[4].Text = '启动失败'
         $j.Row.ForeColor = [System.Drawing.Color]::Firebrick
         $j.Start = $null
     }
@@ -1601,6 +1629,7 @@ function Add-TransferJob {
     $it = New-Object System.Windows.Forms.ListViewItem($name)
     [void]$it.SubItems.Add($dirText)
     [void]$it.SubItems.Add('-')
+    [void]$it.SubItems.Add('-')
     [void]$it.SubItems.Add('等待')
     [void]$W.LvT.Items.Add($it)
     $W.LvT.EnsureVisible($W.LvT.Items.Count - 1)
@@ -1615,6 +1644,8 @@ function Add-TransferJob {
         NetRetry = 0; KilledForOffline = $false
         RateTarget = ''; RateNow = 0; LastBytes = $null
         Uid = $jobUid; SizeKey = $sizeKey; LastAtTicks = 0L; NextProbeAt = $null
+        DoneBytes = $null; NextDirProbeAt = $null; ResumeZ = $false; StopRequested = $false
+        DirLastBytes = $null; DirLastAtTicks = 0L; DirRateReady = $false
     }
     [void]$W.Jobs.Add($job)
     if ($sizeKey) {
@@ -1741,6 +1772,89 @@ function Invoke-WinClearJobs {
     }
 }
 
+# ---------- 传输区任务右键菜单（停止 / 继续 / 取消） ----------
+function Invoke-JobListMouseDown {
+    param($W, $e)
+    if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+    $hit = $W.LvT.HitTest($e.Location)
+    $W.MenuJob = $null
+    if ($hit -and $hit.Item) {
+        $W.LvT.SelectedItems.Clear()
+        $hit.Item.Selected = $true
+        foreach ($j in $W.Jobs) { if ($j.Row -eq $hit.Item) { $W.MenuJob = $j; break } }
+    }
+}
+
+function Invoke-JobMenuOpening {
+    param($W, $e)
+    try {
+        $j = $W.MenuJob
+        if (-not $j -or -not $W.Jobs.Contains($j)) { $e.Cancel = $true; return }
+        $st = [string]$j.Status
+        $activeSt = ($st -eq '等待' -or $st -eq '传输中' -or $st -eq '等待重试')
+        $W.MiJobStop.Enabled = $activeSt
+        $W.MiJobResume.Enabled = ($st -eq '已停止')
+        $W.MiJobCancel.Enabled = $true
+        if ($activeSt -or $st -eq '已停止') { $W.MiJobCancel.Text = '取消传输并从列表移除' }
+        else { $W.MiJobCancel.Text = '从列表移除记录' }
+    } catch { $e.Cancel = $true }
+}
+
+function Invoke-WinStopJob {
+    param($W)
+    $j = $W.MenuJob
+    if (-not $j -or -not $W.Jobs.Contains($j)) { return }
+    $st = [string]$j.Status
+    if ($st -ne '等待' -and $st -ne '传输中' -and $st -ne '等待重试') { return }
+    if ($j.Proc) {
+        $j.StopRequested = $true
+        try { $j.Proc.Kill() } catch { }
+        try { $j.Proc.Dispose() } catch { }
+        $j.Proc = $null
+    }
+    $j.Status = '已停止'
+    $j.NextStart = $null
+    $j.Row.SubItems[2].Text = '-'
+    $j.Row.SubItems[4].Text = '已停止'
+    $j.Row.ForeColor = [System.Drawing.Color]::DimGray
+    Add-Log ("{0}：已手动停止（右键该任务可「继续」）" -f $j.Name)
+}
+
+function Invoke-WinResumeJob {
+    param($W)
+    $j = $W.MenuJob
+    if (-not $j -or -not $W.Jobs.Contains($j)) { return }
+    if ([string]$j.Status -ne '已停止') { return }
+    $j.Retry = 0
+    $j.NetRetry = 0
+    $j.ResumeZ = (-not [bool]$j.IsDir)     # 单文件继续时自动用 /Z 从断点接着传；目录用 /E 自动跳过已完成文件
+    $j.NextStart = $null
+    $j.Status = '等待'
+    $j.Row.SubItems[2].Text = '-'
+    $j.Row.SubItems[4].Text = '等待'
+    $j.Row.ForeColor = [System.Drawing.Color]::Black
+    Add-Log ("{0}：继续传输{1}" -f $j.Name, $(if ($j.ResumeZ) { '（单文件从断点续传）' } else { '' }))
+}
+
+function Invoke-WinCancelJob {
+    param($W)
+    $j = $W.MenuJob
+    if (-not $j -or -not $W.Jobs.Contains($j)) { return }
+    $was = [string]$j.Status
+    if ($j.Proc) {
+        $j.StopRequested = $true
+        try { $j.Proc.Kill() } catch { }
+        try { $j.Proc.Dispose() } catch { }
+        $j.Proc = $null
+    }
+    $W.Jobs.Remove($j)
+    try { $W.LvT.Items.Remove($j.Row) } catch { }
+    $W.MenuJob = $null
+    if ($was -eq '传输中' -or $was -eq '等待' -or $was -eq '等待重试' -or $was -eq '已停止') {
+        Add-Log ("{0}：已取消并从队列移除" -f $j.Name)
+    }
+}
+
 function Invoke-WinTick {
     param($W)
     try {
@@ -1757,8 +1871,8 @@ function Invoke-WinTick {
                     Add-Log ("与 {0} 的网络连接中断（TCP 445 连续 10 秒不通）：窗口保持不关，每 3 秒自动重探，网络恢复后接着传未完成的任务…" -f $W.Peer.Name)
                     try { $W.Form.Text = "传输助手 - 已连接 $($W.Peer.Name)（连接中断，等待网络恢复…）" } catch { }
                     foreach ($jj in $jobs) {
-                        if ($jj.Status -eq '传输中') { $jj.Row.SubItems[3].Text = '网络中断' }
-                        elseif ($jj.Status -eq '等待重试') { $jj.Row.SubItems[3].Text = '等待重连' }
+                        if ($jj.Status -eq '传输中') { $jj.Row.SubItems[4].Text = '网络中断' }
+                        elseif ($jj.Status -eq '等待重试') { $jj.Row.SubItems[4].Text = '等待重连' }
                     }
                 }
             } elseif ($W.Offline) {
@@ -1779,12 +1893,12 @@ function Invoke-WinTick {
                 # 给后台重连一点时间，2 秒后再恢复等待中的任务；同时把断线期间改掉的界面状态恢复
                 foreach ($jj in $jobs) {
                     if ($jj.Status -eq '传输中') {
-                        $jj.Row.SubItems[3].Text = '传输中'
+                        $jj.Row.SubItems[4].Text = '传输中'
                         $jj.Row.ForeColor = [System.Drawing.Color]::FromArgb(0, 90, 170)
                     } elseif ($jj.Status -eq '等待重试') {
                         $jj.NextStart = $nowT.AddSeconds(2)
                     } elseif ($jj.Status -eq '等待') {
-                        $jj.Row.SubItems[3].Text = '等待'
+                        $jj.Row.SubItems[4].Text = '等待'
                         $jj.Row.ForeColor = [System.Drawing.Color]::Black
                     }
                 }
@@ -1816,7 +1930,7 @@ function Invoke-WinTick {
             if ($active.Status -eq '等待重试') {
                 # 断线期间不空跑 robocopy，等网络恢复（上面的分支会把 NextStart 设成立刻）
                 if ($W.Offline) {
-                    if ($active.Row.SubItems[3].Text -ne '等待重连') { $active.Row.SubItems[3].Text = '等待重连' }
+                    if ($active.Row.SubItems[4].Text -ne '等待重连') { $active.Row.SubItems[4].Text = '等待重连' }
                     return
                 }
                 if (-not $active.NextStart -or $nowT -ge $active.NextStart) { Start-JobProc $W $active }
@@ -1843,7 +1957,7 @@ function Invoke-WinTick {
                         $active.Status = '等待重试'
                         $active.NextStart = $nowT.AddSeconds(3)
                         $active.Row.SubItems[2].Text = '-'
-                        $active.Row.SubItems[3].Text = '等待重连'
+                        $active.Row.SubItems[4].Text = '等待重连'
                         $active.Row.ForeColor = [System.Drawing.Color]::DarkOrange
                         Add-Log ("{0} 因网络中断失败(退出码 {1})，等网络恢复后自动继续（已断线 {2} 次）" -f $active.Name, $code, $active.NetRetry)
                     } else {
@@ -1852,7 +1966,7 @@ function Invoke-WinTick {
                         $active.Status = '等待重试'
                         $active.NextStart = (Get-Date).AddSeconds($waitSec)
                         $active.Row.SubItems[2].Text = '-'
-                        $active.Row.SubItems[3].Text = ('重试 {0}/{1}' -f $active.Retry, $active.MaxRetry)
+                        $active.Row.SubItems[4].Text = ('重试 {0}/{1}' -f $active.Retry, $active.MaxRetry)
                         $active.Row.ForeColor = [System.Drawing.Color]::DarkOrange
                         Add-Log ("{0} 失败(退出码 {1})，{2} 秒后第 {3}/{4} 次重试（重试前重新解析对端 IP）" -f $active.Name, $code, $waitSec, $active.Retry, $active.MaxRetry)
                     }
@@ -1868,41 +1982,85 @@ function Invoke-WinTick {
                     $active.Status = $st
                     $active.Exit = $code
                     $active.Row.SubItems[2].Text = $rate
-                    $active.Row.SubItems[3].Text = $st
+                    if ($code -lt 8 -and $active.Size -and $active.Size -gt 0) { $active.Row.SubItems[3].Text = '100%' }
+                    $active.Row.SubItems[4].Text = $st
                     if ($code -lt 8) { $active.Row.ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 60) }
                     else { $active.Row.ForeColor = [System.Drawing.Color]::Firebrick }
                     if ($code -ge 8) { Add-Log ("{0} 重试 {1} 次后仍失败(退出码 {2})，日志：{3}" -f $active.Name, $active.Retry, $code, $active.Log) }
                     else { Add-Log ("{0} 完成：用时 {1:N1} 秒，平均 {2}（日志：{3}）" -f $active.Name, $el, $rate, $active.Log) }
                 }
             } else {
-                # 实时速率：只对「单个文件」任务每秒探一次目标文件大小（一次 FileInfo，开销很小）；
-                # 目录任务不再递归枚举远端目录（大量零碎文件时每秒枚举一次会把 SMB 打满、拖慢 robocopy 甚至卡住所有操作），
-                # 目录的速率改用下方「总大小 ÷ 已用时间」的均值兜底。断线期间停止探测。
+                # 速率 / 进度采样全部在 TAProbe 线程池里做，界面只读缓存，不在 UI 线程碰 SMB：
+                # - 单文件：每秒探一次目标文件大小 → 实时速率 + 精确进度/剩余
+                # - 目录：每 5 秒探一次目标目录已写入总字节（上一次没完成不重复排）→ 两次采样的增量算实时速率，
+                #        并用已写入字节 / 总大小算进度和剩余；没凑够两个采样点时速率显示 '-'
                 $pk = 'size|' + [string]$W.Key + '|' + [string]$active.Uid
-                if (-not $active.IsDir -and -not $W.Offline) {
-                    if (-not $active.NextProbeAt -or $nowT -ge $active.NextProbeAt) {
-                        try { [TAProbe]::ProbeSize($pk, [string]$active.RateTarget, $false) } catch { }
-                        $active.NextProbeAt = $nowT.AddMilliseconds(1000)
+                $dk = 'dir|' + [string]$W.Key + '|' + [string]$active.Uid
+                if (-not $W.Offline) {
+                    if (-not $active.IsDir) {
+                        if (-not $active.NextProbeAt -or $nowT -ge $active.NextProbeAt) {
+                            try { [TAProbe]::ProbeSize($pk, [string]$active.RateTarget, $false) } catch { }
+                            $active.NextProbeAt = $nowT.AddMilliseconds(1000)
+                        }
+                    } else {
+                        if (-not $active.NextDirProbeAt -or $nowT -ge $active.NextDirProbeAt) {
+                            try { [TAProbe]::ProbeSize($dk, [string]$active.RateTarget, $true) } catch { }
+                            $active.NextDirProbeAt = $nowT.AddSeconds(5)
+                        }
                     }
                 }
-                [long]$pb = 0L; [long]$pat = 0L; [bool]$phas = $false; [bool]$prun = $false
-                [void][TAProbe]::TryReadSize($pk, [ref]$pb, [ref]$pat, [ref]$phas, [ref]$prun)
-                if ($phas -and $pat -gt [long]$active.LastAtTicks) {
-                    if ([long]$active.LastAtTicks -gt 0) {
-                        $dt = ($pat - [long]$active.LastAtTicks) / 10000000.0
-                        $delta = [double]$pb - [double]$active.LastBytes
-                        if ($delta -lt 0) { $delta = 0 }
-                        if ($dt -gt 0.01) { $active.RateNow = $delta / $dt }
+                if (-not $active.IsDir) {
+                    [long]$pb = 0L; [long]$pat = 0L; [bool]$phas = $false; [bool]$prun = $false
+                    [void][TAProbe]::TryReadSize($pk, [ref]$pb, [ref]$pat, [ref]$phas, [ref]$prun)
+                    if ($phas -and $pat -gt [long]$active.LastAtTicks) {
+                        if ([long]$active.LastAtTicks -gt 0) {
+                            $dt = ($pat - [long]$active.LastAtTicks) / 10000000.0
+                            $delta = [double]$pb - [double]$active.LastBytes
+                            if ($delta -lt 0) { $delta = 0 }
+                            if ($dt -gt 0.01) { $active.RateNow = $delta / $dt }
+                        }
+                        $active.LastBytes = $pb
+                        $active.LastAtTicks = $pat
+                        $active.DoneBytes = $pb
                     }
-                    $active.LastBytes = $pb
-                    $active.LastAtTicks = $pat
-                }
-                if ($active.RateNow -gt 0) {
-                    $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f ($active.RateNow / 1MB)
+                    if ($active.RateNow -gt 0) {
+                        $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f ($active.RateNow / 1MB)
+                    } else {
+                        $el = ($nowT - $active.Start).TotalSeconds
+                        if ($active.Size -and $active.Size -gt 0 -and $el -gt 0.5) {
+                            $active.Row.SubItems[3].Text = Format-ProgressText 0 $active.Size
+                        }
+                    }
+                    if ($null -ne $active.DoneBytes) {
+                        $active.Row.SubItems[3].Text = Format-ProgressText $active.DoneBytes $active.Size
+                    }
                 } else {
-                    $el = ($nowT - $active.Start).TotalSeconds
-                    if ($active.Size -and $active.Size -gt 0 -and $el -gt 0.5) {
-                        $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f (($active.Size / 1MB) / $el)
+                    [long]$db = 0L; [long]$dat = 0L; [bool]$dhas = $false; [bool]$drun = $false
+                    [void][TAProbe]::TryReadSize($dk, [ref]$db, [ref]$dat, [ref]$dhas, [ref]$drun)
+                    if ($dhas) {
+                        $active.DoneBytes = $db
+                        if ([long]$active.DirLastAtTicks -gt 0 -and $dat -gt [long]$active.DirLastAtTicks) {
+                            $dd = ($dat - [long]$active.DirLastAtTicks) / 10000000.0
+                            if ($dd -gt 0.05) {
+                                $dbytes = [double]$db - [double]$active.DirLastBytes
+                                if ($dbytes -lt 0) { $dbytes = 0 }
+                                $active.RateNow = $dbytes / $dd
+                                $active.DirRateReady = $true
+                            }
+                        }
+                        $active.DirLastBytes = $db
+                        $active.DirLastAtTicks = $dat
+                    }
+                    # 目录任务的实时速率 = 两次目标目录字节采样之间的增量（约每 5 秒一个采样点）；
+                    # 还没凑够两个采样点时显示 '-'，不再把「总大小÷已用时间」的累计均值当瞬时速度显示
+                    if ($active.DirRateReady) {
+                        $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f ($active.RateNow / 1MB)
+                    } else {
+                        $active.Row.SubItems[2].Text = '-'
+                    }
+                    if ($active.Size -and $active.Size -gt 0) {
+                        $done = if ($null -ne $active.DoneBytes) { $active.DoneBytes } else { 0 }
+                        $active.Row.SubItems[3].Text = Format-ProgressText $done $active.Size
                     }
                 }
                 return
@@ -1912,7 +2070,7 @@ function Invoke-WinTick {
         if ($W.Offline) {
             # 断线中：排队的新任务先不启动，只把界面状态标出来
             foreach ($j in $jobs) {
-                if ($j.Status -eq '等待') { $j.Row.SubItems[3].Text = '等待重连' }
+                if ($j.Status -eq '等待') { $j.Row.SubItems[4].Text = '等待重连' }
             }
             return
         }
@@ -2025,7 +2183,7 @@ function Open-PeerWindow {
     $f.Text = "传输助手 - 已连接 $PeerHost"
     $f.Size = New-Object System.Drawing.Size(1420, 820)
     $f.StartPosition = 'CenterScreen'
-    $f.MinimumSize = New-Object System.Drawing.Size(1120, 600)
+    $f.MinimumSize = New-Object System.Drawing.Size(1220, 600)
     $f.BackColor = [System.Drawing.Color]::White
 
     $grid = New-Object System.Windows.Forms.TableLayoutPanel
@@ -2033,9 +2191,9 @@ function Open-PeerWindow {
     $grid.ColumnCount = 3
     $grid.RowCount = 1
     $pct = [System.Windows.Forms.SizeType]::Percent
-    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle($pct, 34)))
-    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle($pct, 32)))
-    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle($pct, 34)))
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle($pct, 30)))
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle($pct, 40)))
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle($pct, 30)))
     [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle($pct, 100)))
 
     $lp = New-BrowserPane -RootPath '' -PaneTitle '本机' -Side 'local'
@@ -2053,10 +2211,11 @@ function Open-PeerWindow {
     $lvT.GridLines = $true
     $lvT.HideSelection = $false
     $lvT.AllowDrop = $true
-    [void]$lvT.Columns.Add('文件名', 150)
-    [void]$lvT.Columns.Add('方向', 56)
-    [void]$lvT.Columns.Add('速率', 84)
-    [void]$lvT.Columns.Add('状态', 110)
+    [void]$lvT.Columns.Add('文件名', 130)
+    [void]$lvT.Columns.Add('方向', 48)
+    [void]$lvT.Columns.Add('速率', 92)
+    [void]$lvT.Columns.Add('进度 / 剩余', 128)
+    [void]$lvT.Columns.Add('状态', 84)
     $mid.Controls.Add($lvT)
 
     $midTop = New-Object System.Windows.Forms.Panel
@@ -2072,21 +2231,21 @@ function Open-PeerWindow {
 
     $btnClearJobs = New-Object System.Windows.Forms.Button
     $btnClearJobs.Text = '清空'
-    $btnClearJobs.Location = New-Object System.Drawing.Point(180, 5)
-    $btnClearJobs.Size = New-Object System.Drawing.Size(56, 26)
+    $btnClearJobs.Location = New-Object System.Drawing.Point(74, 5)
+    $btnClearJobs.Size = New-Object System.Drawing.Size(52, 26)
     $btnClearJobs.FlatStyle = 'Flat'
     $midTop.Controls.Add($btnClearJobs)
 
     $chkRestart = New-Object System.Windows.Forms.CheckBox
     $chkRestart.Text = '断点续传(/Z)'
-    $chkRestart.Location = New-Object System.Drawing.Point(246, 8)
+    $chkRestart.Location = New-Object System.Drawing.Point(132, 8)
     $chkRestart.AutoSize = $true
     $chkRestart.ForeColor = [System.Drawing.Color]::DimGray
     $midTop.Controls.Add($chkRestart)
 
     $lblRetry = New-Object System.Windows.Forms.Label
     $lblRetry.Text = '失败自动重试'
-    $lblRetry.Location = New-Object System.Drawing.Point(366, 9)
+    $lblRetry.Location = New-Object System.Drawing.Point(240, 9)
     $lblRetry.AutoSize = $true
     $lblRetry.ForeColor = [System.Drawing.Color]::DimGray
     $midTop.Controls.Add($lblRetry)
@@ -2095,16 +2254,32 @@ function Open-PeerWindow {
     $nudRetry.Minimum = 0
     $nudRetry.Maximum = 5
     $nudRetry.Value = 3
-    $nudRetry.Location = New-Object System.Drawing.Point(444, 6)
-    $nudRetry.Size = New-Object System.Drawing.Size(42, 24)
+    $nudRetry.Location = New-Object System.Drawing.Point(326, 6)
+    $nudRetry.Size = New-Object System.Drawing.Size(40, 24)
     $midTop.Controls.Add($nudRetry)
+
+    # 目录任务并发线程数：机械盘/大文件多时调小（甚至 1 条流），大量小文件时可调大
+    $lblMt = New-Object System.Windows.Forms.Label
+    $lblMt.Text = '并发'
+    $lblMt.Location = New-Object System.Drawing.Point(374, 9)
+    $lblMt.AutoSize = $true
+    $lblMt.ForeColor = [System.Drawing.Color]::DimGray
+    $midTop.Controls.Add($lblMt)
+
+    $cboMt = New-Object System.Windows.Forms.ComboBox
+    $cboMt.DropDownStyle = 'DropDownList'
+    $cboMt.Location = New-Object System.Drawing.Point(406, 6)
+    $cboMt.Size = New-Object System.Drawing.Size(56, 24)
+    [void]$cboMt.Items.AddRange(@('1', '2', '4', '8', '16'))
+    $cboMt.SelectedItem = '4'
+    $midTop.Controls.Add($cboMt)
     $mid.Controls.Add($midTop)
 
     $midBottom = New-Object System.Windows.Forms.Panel
     $midBottom.Dock = 'Bottom'
     $midBottom.Height = 26
     $lblTip = New-Object System.Windows.Forms.Label
-    $lblTip.Text = '拖到中间或右键：左侧文件 → 对方当前目录；右侧文件 → 本地当前目录'
+    $lblTip.Text = '拖到中间/右键传输；传输区右键任务：停止、继续、取消'
     $lblTip.Location = New-Object System.Drawing.Point(6, 4)
     $lblTip.AutoSize = $true
     $lblTip.ForeColor = [System.Drawing.Color]::DimGray
@@ -2124,6 +2299,17 @@ function Open-PeerWindow {
     $miPull.Text = '◀ 拉取到本地当前目录'
     [void]$rp.Menu.Items.Add($miPull)
 
+    # 传输区任务右键菜单（停止 / 继续 / 取消）
+    $menuJobs = New-Object System.Windows.Forms.ContextMenuStrip
+    $miJobStop = New-Object System.Windows.Forms.ToolStripMenuItem
+    $miJobStop.Text = '停止（暂停，可继续）'
+    $miJobResume = New-Object System.Windows.Forms.ToolStripMenuItem
+    $miJobResume.Text = '继续传输'
+    $miJobCancel = New-Object System.Windows.Forms.ToolStripMenuItem
+    $miJobCancel.Text = '取消传输并从列表移除'
+    [void]$menuJobs.Items.AddRange(@($miJobStop, $miJobResume, $miJobCancel))
+    $lvT.ContextMenuStrip = $menuJobs
+
     # ---------- 队列泵 ----------
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 400
@@ -2132,8 +2318,10 @@ function Open-PeerWindow {
     $W = @{
         Form = $f; Key = $Key; Peer = $peer; Lp = $lp; Rp = $rp; Mid = $mid
         LvT = $lvT; Jobs = (New-Object System.Collections.ArrayList)
-        Timer = $timer; NudRetry = $nudRetry; ChkRestart = $chkRestart
+        Timer = $timer; NudRetry = $nudRetry; ChkRestart = $chkRestart; CboMt = $cboMt
         BtnClearJobs = $btnClearJobs; MiSend = $miSend; MiPull = $miPull
+        MenuJobs = $menuJobs; MiJobStop = $miJobStop; MiJobResume = $miJobResume; MiJobCancel = $miJobCancel
+        MenuJob = $null
     }
     $f.Tag = $W
     $timer.Tag = $W
@@ -2142,14 +2330,25 @@ function Open-PeerWindow {
     $miPull.Tag = $W
     $lvT.Tag = $W
     $mid.Tag = $W
+    $cboMt.Tag = $W
+    $menuJobs.Tag = $W
+    $miJobStop.Tag = $W
+    $miJobResume.Tag = $W
+    $miJobCancel.Tag = $W
 
     # 事件脚本块只做转发：$s.Tag 就是 $W
     $chkRestart.Add_CheckedChanged({ param($s, $e) $script:UseRestartable = [bool]$s.Checked })
+    $cboMt.Add_SelectedIndexChanged({ param($s, $e) if ($null -ne $s.SelectedItem) { try { $script:MtThreads = [int]$s.SelectedItem } catch { } } })
     $btnClearJobs.Add_Click({ param($s, $e) Invoke-WinClearJobs $s.Tag })
     $miSend.Add_Click({ param($s, $e) Invoke-WinSend $s.Tag })
     $miPull.Add_Click({ param($s, $e) Invoke-WinPull $s.Tag })
     $timer.Add_Tick({ param($s, $e) Invoke-WinTick $s.Tag })
     $f.Add_FormClosed({ param($s, $e) Invoke-WinClosed $s.Tag })
+    $lvT.Add_MouseDown({ param($s, $e) Invoke-JobListMouseDown $s.Tag $e })
+    $menuJobs.Add_Opening({ param($s, $e) Invoke-JobMenuOpening $s.Tag $e })
+    $miJobStop.Add_Click({ param($s, $e) Invoke-WinStopJob $s.Tag })
+    $miJobResume.Add_Click({ param($s, $e) Invoke-WinResumeJob $s.Tag })
+    $miJobCancel.Add_Click({ param($s, $e) Invoke-WinCancelJob $s.Tag })
 
     # 中间传输区接收拖拽
     $lvT.Add_DragEnter({ param($s, $e) Invoke-MidDragEnter $s.Tag $e })
