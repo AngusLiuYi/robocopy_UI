@@ -163,6 +163,38 @@ public static class TAProbe {
         }
     }
 
+    // 读本地进程（robocopy）的 IO 计数：ReadTransferCount 就是本轮累计读出的字节数。
+    // 为什么不用远端文件/目录大小：Windows SMB 客户端的目录/文件信息缓存默认 10 秒
+    // （DirectoryCacheLifetime / FileInfoCacheLifetime = 10），每秒去问 \\对端\... 文件大小
+    // 拿到的还是 10 秒前的旧值，小文件传完前看不到变化、大文件像卡住；而且递归枚举远端目录还会抢带宽。
+    // robocopy 是本地子进程，读它的 IO 计数是本机 API（微秒级），实时、准确、完全不碰 SMB。
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr h);
+
+    public static bool ReadIo(int pid, out long readBytes, out long writeBytes) {
+        readBytes = 0; writeBytes = 0;
+        if (pid <= 0) return false;
+        IntPtr h = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) h = OpenProcess(0x0400, false, pid); // PROCESS_QUERY_INFORMATION
+        if (h == IntPtr.Zero) return false;
+        try {
+            IO_COUNTERS c;
+            if (!GetProcessIoCounters(h, out c)) return false;
+            readBytes = (long)c.ReadTransferCount;
+            writeBytes = (long)c.WriteTransferCount;
+            return true;
+        } catch { return false; } finally { CloseHandle(h); }
+    }
+
     // 安排一次后台心跳检查：先看 hb-<名字>.json；按 IP 连接时名字可能不是设备名，再到 _peer 目录里找最新的 hb-*.json
     public static void ProbeAlive(string key, string hbFile, string peerDir) {
         AliveEntry e;
@@ -1548,17 +1580,19 @@ function Start-JobProc {
     $j.Start = Get-Date
     $j.KilledForOffline = $false
     $j.RateTarget = Join-Path $dstDir $j.Name
-    # 每次开始 / 重试都换一个新的探测键：旧一轮后台探测的结果不会算到这一轮速率里
+    # 每次开始 / 重试都换一个新的探测键，并重置本轮的 IO 采样：
+    # 继续/重试时以上一次已完成的进度为基准（BaseDoneBytes），本轮 robocopy 的读计数从 0 重新累计
     $j.Uid = [guid]::NewGuid().ToString('N')
-    $j.LastBytes = $null
-    $j.LastAtTicks = 0L
-    $j.NextProbeAt = $null
+    $base = 0L
+    if ($null -ne $j.DoneBytes) { $base = [long]$j.DoneBytes }
+    if ($j.Size -and $base -gt [long]$j.Size) { $base = [long]$j.Size }
+    $j.BaseDoneBytes = $base
+    $j.DoneBytes = $base
+    $j.IoLastRead = 0L
+    $j.IoLastAtTicks = 0L
+    $j.RateReady = $false
     $j.RateNow = 0
-    $j.DoneBytes = $null
-    $j.NextDirProbeAt = $null
-    $j.DirLastBytes = $null
-    $j.DirLastAtTicks = 0L
-    $j.DirRateReady = $false
+    $j.NextProbeAt = $null
     $j.StopRequested = $false
     # 每次开始都记一行实际走的对端 IP 和本机网卡（有线/WiFi），排查时一眼看出任务走的是哪条路
     if (-not $W.Peer.Smoke) {
@@ -1568,7 +1602,11 @@ function Start-JobProc {
         $j.Proc = Start-Process robocopy.exe -ArgumentList $argList -WindowStyle Hidden -PassThru -ErrorAction Stop
         $j.Status = '传输中'
         $j.Row.SubItems[2].Text = '-'
-        $j.Row.SubItems[3].Text = '-'
+        if ($j.Size -and $j.Size -gt 0) {
+            $j.Row.SubItems[3].Text = Format-ProgressText ([long]$j.BaseDoneBytes) $j.Size
+        } else {
+            $j.Row.SubItems[3].Text = '-'
+        }
         $j.Row.SubItems[4].Text = '传输中'
         $j.Row.ForeColor = [System.Drawing.Color]::FromArgb(0, 90, 170)
     } catch {
@@ -1642,10 +1680,10 @@ function Add-TransferJob {
         Proc = $null; Log = $null; Start = $null; Status = '等待'; Exit = $null
         Retry = 0; MaxRetry = $maxRetry; NextStart = $null
         NetRetry = 0; KilledForOffline = $false
-        RateTarget = ''; RateNow = 0; LastBytes = $null
-        Uid = $jobUid; SizeKey = $sizeKey; LastAtTicks = 0L; NextProbeAt = $null
-        DoneBytes = $null; NextDirProbeAt = $null; ResumeZ = $false; StopRequested = $false
-        DirLastBytes = $null; DirLastAtTicks = 0L; DirRateReady = $false
+        RateTarget = ''; RateNow = 0; RateReady = $false
+        Uid = $jobUid; SizeKey = $sizeKey
+        BaseDoneBytes = 0L; IoLastRead = 0L; IoLastAtTicks = 0L; NextProbeAt = $null
+        DoneBytes = $null; ResumeZ = $false; StopRequested = $false
     }
     [void]$W.Jobs.Add($job)
     if ($sizeKey) {
@@ -1807,6 +1845,17 @@ function Invoke-WinStopJob {
     $st = [string]$j.Status
     if ($st -ne '等待' -and $st -ne '传输中' -and $st -ne '等待重试') { return }
     if ($j.Proc) {
+        # 停止前最后读一次本机 IO 计数，把进度更新到停止瞬间（继续时以它为续传基准）
+        try {
+            $rpid = [int]$j.Proc.Id
+            [long]$r = 0L; [long]$w = 0L
+            if ([TAProbe]::ReadIo($rpid, [ref]$r, [ref]$w)) {
+                $done = [long]$j.BaseDoneBytes + $r
+                if ($j.Size -and $done -gt [long]$j.Size) { $done = [long]$j.Size }
+                $j.DoneBytes = $done
+                if ($j.Size -and $j.Size -gt 0) { $j.Row.SubItems[3].Text = Format-ProgressText $done $j.Size }
+            }
+        } catch { }
         $j.StopRequested = $true
         try { $j.Proc.Kill() } catch { }
         try { $j.Proc.Dispose() } catch { }
@@ -1974,7 +2023,17 @@ function Invoke-WinTick {
                     $el = ($nowT - $active.Start).TotalSeconds
                     if ($el -lt 0.05) { $el = 0.05 }
                     $rate = '-'
-                    if ($active.Size -and $active.Size -gt 0) { $rate = '{0:N1} MB/s' -f (($active.Size / 1MB) / $el) }
+                    # 本轮平均 = 本轮实际传输的字节 ÷ 本轮用时（续传/继续时不再拿整个文件大小去除，避免虚高）
+                    $moved = 0.0
+                    if ($active.Size -and $active.Size -gt 0) {
+                        $base = 0L
+                        if ($null -ne $active.BaseDoneBytes) { $base = [long]$active.BaseDoneBytes }
+                        $moved = [double]([long]$active.Size - $base)
+                        if ($moved -le 0) { $moved = [double]$active.Size }
+                    } elseif ($active.DoneBytes -and [long]$active.DoneBytes -gt 0) {
+                        $moved = [double]$active.DoneBytes
+                    }
+                    if ($moved -gt 0) { $rate = '{0:N1} MB/s' -f (($moved / 1MB) / $el) }
                     elseif ($active.RateNow -gt 0) { $rate = '{0:N1} MB/s' -f ($active.RateNow / 1MB) }
                     $st = '完成'
                     if ($code -eq 0) { $st = '完成(无变化)' }
@@ -1982,7 +2041,7 @@ function Invoke-WinTick {
                     $active.Status = $st
                     $active.Exit = $code
                     $active.Row.SubItems[2].Text = $rate
-                    if ($code -lt 8 -and $active.Size -and $active.Size -gt 0) { $active.Row.SubItems[3].Text = '100%' }
+                    if ($code -lt 8) { $active.Row.SubItems[3].Text = '100%' }
                     $active.Row.SubItems[4].Text = $st
                     if ($code -lt 8) { $active.Row.ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 60) }
                     else { $active.Row.ForeColor = [System.Drawing.Color]::Firebrick }
@@ -1990,78 +2049,57 @@ function Invoke-WinTick {
                     else { Add-Log ("{0} 完成：用时 {1:N1} 秒，平均 {2}（日志：{3}）" -f $active.Name, $el, $rate, $active.Log) }
                 }
             } else {
-                # 速率 / 进度采样全部在 TAProbe 线程池里做，界面只读缓存，不在 UI 线程碰 SMB：
-                # - 单文件：每秒探一次目标文件大小 → 实时速率 + 精确进度/剩余
-                # - 目录：每 5 秒探一次目标目录已写入总字节（上一次没完成不重复排）→ 两次采样的增量算实时速率，
-                #        并用已写入字节 / 总大小算进度和剩余；没凑够两个采样点时速率显示 '-'
-                $pk = 'size|' + [string]$W.Key + '|' + [string]$active.Uid
-                $dk = 'dir|' + [string]$W.Key + '|' + [string]$active.Uid
-                if (-not $W.Offline) {
-                    if (-not $active.IsDir) {
-                        if (-not $active.NextProbeAt -or $nowT -ge $active.NextProbeAt) {
-                            try { [TAProbe]::ProbeSize($pk, [string]$active.RateTarget, $false) } catch { }
-                            $active.NextProbeAt = $nowT.AddMilliseconds(1000)
+                # 速率 / 进度：直接读本机 robocopy 子进程的 IO 计数（ReadTransferCount = 本轮累计读出的字节），
+                # 每 400ms 采样一次，增量算实时速率，已读字节 + 上次基准算进度/剩余。
+                # 不再每秒/每 5 秒去问远端目标文件/目录大小：Windows SMB 客户端的目录/文件信息缓存默认 10 秒
+                # （DirectoryCacheLifetime / FileInfoCacheLifetime = 10），问出来的大小 10 秒才变一次，
+                # 小文件传完都看不到刷新、大文件像卡住；目录递归枚举还会抢 robocopy 的带宽。
+                # 本机 IO 计数是内核 API（微秒级），实时准确，不碰 SMB，也不卡界面。
+                if (-not $W.Offline -and $active.Proc) {
+                    if (-not $active.NextProbeAt -or $nowT -ge $active.NextProbeAt) {
+                        $active.NextProbeAt = $nowT.AddMilliseconds(150)
+                        $rpid = 0
+                        try { $rpid = [int]$active.Proc.Id } catch { }
+                        [long]$ioRead = 0L; [long]$ioWrite = 0L
+                        [bool]$ioOk = $false
+                        if ($rpid -gt 0) {
+                            try { $ioOk = [TAProbe]::ReadIo($rpid, [ref]$ioRead, [ref]$ioWrite) } catch { }
                         }
-                    } else {
-                        if (-not $active.NextDirProbeAt -or $nowT -ge $active.NextDirProbeAt) {
-                            try { [TAProbe]::ProbeSize($dk, [string]$active.RateTarget, $true) } catch { }
-                            $active.NextDirProbeAt = $nowT.AddSeconds(5)
+                        if ($ioOk) {
+                            $ut = [DateTime]::UtcNow.Ticks
+                            if ([long]$active.IoLastAtTicks -gt 0) {
+                                $dt = ($ut - [long]$active.IoLastAtTicks) / 10000000.0
+                                $delta = $ioRead - [long]$active.IoLastRead
+                                if ($delta -lt 0) { $delta = 0L }
+                                if ($dt -gt 0.02) {
+                                    $active.RateNow = $delta / $dt
+                                    $active.RateReady = $true
+                                }
+                            } else {
+                                # 第一个采样点：用「本轮已读字节 ÷ 启动至今」先给初始速率，小文件也能马上刷新
+                                $el0 = ($nowT - $active.Start).TotalSeconds
+                                if ($el0 -lt 0.05) { $el0 = 0.05 }
+                                if ($ioRead -gt 0) {
+                                    $active.RateNow = $ioRead / $el0
+                                    $active.RateReady = $true
+                                }
+                            }
+                            $active.IoLastRead = $ioRead
+                            $active.IoLastAtTicks = $ut
+                            $done = [long]$active.BaseDoneBytes + $ioRead
+                            if ($active.Size -and $done -gt [long]$active.Size) { $done = [long]$active.Size }
+                            $active.DoneBytes = $done
                         }
                     }
                 }
-                if (-not $active.IsDir) {
-                    [long]$pb = 0L; [long]$pat = 0L; [bool]$phas = $false; [bool]$prun = $false
-                    [void][TAProbe]::TryReadSize($pk, [ref]$pb, [ref]$pat, [ref]$phas, [ref]$prun)
-                    if ($phas -and $pat -gt [long]$active.LastAtTicks) {
-                        if ([long]$active.LastAtTicks -gt 0) {
-                            $dt = ($pat - [long]$active.LastAtTicks) / 10000000.0
-                            $delta = [double]$pb - [double]$active.LastBytes
-                            if ($delta -lt 0) { $delta = 0 }
-                            if ($dt -gt 0.01) { $active.RateNow = $delta / $dt }
-                        }
-                        $active.LastBytes = $pb
-                        $active.LastAtTicks = $pat
-                        $active.DoneBytes = $pb
-                    }
-                    if ($active.RateNow -gt 0) {
-                        $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f ($active.RateNow / 1MB)
-                    } else {
-                        $el = ($nowT - $active.Start).TotalSeconds
-                        if ($active.Size -and $active.Size -gt 0 -and $el -gt 0.5) {
-                            $active.Row.SubItems[3].Text = Format-ProgressText 0 $active.Size
-                        }
-                    }
-                    if ($null -ne $active.DoneBytes) {
-                        $active.Row.SubItems[3].Text = Format-ProgressText $active.DoneBytes $active.Size
-                    }
+                if ($active.RateReady) {
+                    $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f ($active.RateNow / 1MB)
                 } else {
-                    [long]$db = 0L; [long]$dat = 0L; [bool]$dhas = $false; [bool]$drun = $false
-                    [void][TAProbe]::TryReadSize($dk, [ref]$db, [ref]$dat, [ref]$dhas, [ref]$drun)
-                    if ($dhas) {
-                        $active.DoneBytes = $db
-                        if ([long]$active.DirLastAtTicks -gt 0 -and $dat -gt [long]$active.DirLastAtTicks) {
-                            $dd = ($dat - [long]$active.DirLastAtTicks) / 10000000.0
-                            if ($dd -gt 0.05) {
-                                $dbytes = [double]$db - [double]$active.DirLastBytes
-                                if ($dbytes -lt 0) { $dbytes = 0 }
-                                $active.RateNow = $dbytes / $dd
-                                $active.DirRateReady = $true
-                            }
-                        }
-                        $active.DirLastBytes = $db
-                        $active.DirLastAtTicks = $dat
-                    }
-                    # 目录任务的实时速率 = 两次目标目录字节采样之间的增量（约每 5 秒一个采样点）；
-                    # 还没凑够两个采样点时显示 '-'，不再把「总大小÷已用时间」的累计均值当瞬时速度显示
-                    if ($active.DirRateReady) {
-                        $active.Row.SubItems[2].Text = '{0:N1} MB/s' -f ($active.RateNow / 1MB)
-                    } else {
-                        $active.Row.SubItems[2].Text = '-'
-                    }
-                    if ($active.Size -and $active.Size -gt 0) {
-                        $done = if ($null -ne $active.DoneBytes) { $active.DoneBytes } else { 0 }
-                        $active.Row.SubItems[3].Text = Format-ProgressText $done $active.Size
-                    }
+                    $active.Row.SubItems[2].Text = '-'
+                }
+                if ($active.Size -and $active.Size -gt 0) {
+                    $done = if ($null -ne $active.DoneBytes) { [long]$active.DoneBytes } else { 0L }
+                    $active.Row.SubItems[3].Text = Format-ProgressText $done $active.Size
                 }
                 return
             }
